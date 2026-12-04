@@ -1,8 +1,11 @@
 type CaseOrder = { id: string; created_at: string }
 
 const CLOCK = String.raw`\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?`
-const CALENDAR_DAY = String.raw`(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}`
-const DAY = String.raw`${CALENDAR_DAY}|\d{4}(?:\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?)`
+const YEAR = String.raw`(?:\d{4}|[+-]\d{6})`
+const CALENDAR_DAY = String.raw`${YEAR}-\d{2}-\d{2}`
+const DAY = String.raw`${CALENDAR_DAY}|${YEAR}(?:\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?)`
+const COMPACT_DAY = new RegExp(String.raw`^(${YEAR})(\d{2})(\d{2})$`)
+const WEEK_DAY = new RegExp(String.raw`^(${YEAR})-?W(\d{2})(?:-?([1-7]))?$`)
 // Include Python whitespace characters that ECMAScript leaves out of \s.
 const WHITESPACE = String.raw`[\s\u001c-\u001f\u0085]`
 const EDGE_WHITESPACE = new RegExp(`^${WHITESPACE}+|${WHITESPACE}+$`, 'g')
@@ -15,21 +18,27 @@ const DATE_LIMIT_MILLISECONDS = 8_640_000_000_000_000
 const GREGORIAN_CYCLE_MILLISECONDS = 146_097 * 86_400_000
 
 function calendarDate(date: string): string {
-  const weekDate = /^(\d{4})-?W(\d{2})(?:-?([1-7]))?$/.exec(date)
-  if (!weekDate) return date.replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')
+  const weekDate = WEEK_DAY.exec(date)
+  if (!weekDate) return date.replace(COMPACT_DAY, '$1-$2-$3')
 
   // ISO week 1 contains January 4, and each week's Thursday is in its ISO year.
   const [, year, week, weekday = '1'] = weekDate
-  const day = new Date(`${year}-01-04T00:00:00Z`)
+  // Use a full Gregorian cycle to keep the week calculation inside the Date range.
+  const shift = year === '-271821' ? -400 : year === '+275760' ? 400 : 0
+  const weekYear = shift ? `${year[0]}${Math.abs(Number(year) - shift)}` : year
+  const day = new Date(`${weekYear}-01-04T00:00:00Z`)
   const daysSinceMonday = (day.getUTCDay() + 6) % 7
   day.setUTCDate(7 - daysSinceMonday + (Number(week) - 1) * 7)
-  if (day.getUTCFullYear() !== Number(year)) return date
+  if (day.getUTCFullYear() !== Number(weekYear)) return date
   day.setUTCDate(day.getUTCDate() + Number(weekday) - 4)
-  return day.toISOString().split('T')[0]
+  const [normalized] = day.toISOString().split('T')
+  return shift ? `${year[0]}${Math.abs(day.getUTCFullYear() + shift)}${normalized.slice(7)}` : normalized
 }
 
 function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, signedOffsetFraction?: string] {
-  const match = STORED_TIMESTAMP.exec(date)
+  // Route named UTC suffixes on expanded years through ISO normalization.
+  const timestamp = /^[+-]/.test(date) ? date.replace(/(?:GMT|UTC)$/i, 'Z') : date
+  const match = STORED_TIMESTAMP.exec(timestamp)
   if (!match) return [date, 0]
 
   const [, day, separator, clock, fraction = '', zone = ''] = match
@@ -54,7 +63,8 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   const sign = zoneHour[0]
   // Python treats an offset with zero whole seconds as UTC even with a fraction.
   const zeroOffset = zoneHour.slice(1) === '00' && zoneMinute === '00' && seconds === 0
-  const signedOffsetFraction = offsetFraction && !zeroOffset ? `${sign}${offsetFraction}` : undefined
+  // Python truncates offset fractions to microseconds.
+  const signedOffsetFraction = offsetFraction && !zeroOffset ? `${sign}${offsetFraction.slice(0, 6)}` : undefined
   return [`${iso}${zoneHour}:${zoneMinute}`, sign === '-' ? -seconds : seconds, signedOffsetFraction]
 }
 
@@ -80,8 +90,7 @@ function stamp(iso: string): [milliseconds: number, remainder: string] {
   // The server treats stored timestamps without a zone as UTC.
   const utcDate = date.replace(ZONELESS_TIMESTAMP, '$1T$2Z')
   let milliseconds = Date.parse(utcDate)
-  const parseFailed = Number.isNaN(milliseconds)
-  if (parseFailed && (offsetSeconds || signedOffsetFraction)) milliseconds = parseBoundaryTimestamp(utcDate)
+  if (Number.isNaN(milliseconds) && (offsetSeconds || signedOffsetFraction)) milliseconds = parseBoundaryTimestamp(utcDate)
   if (Number.isNaN(milliseconds)) return [0, '']
   milliseconds -= offsetSeconds * 1000
 
@@ -97,7 +106,9 @@ function stamp(iso: string): [milliseconds: number, remainder: string] {
     milliseconds += Number((adjusted - remainingUnits) / unitsPerMillisecond)
     remainder = remainingUnits.toString().padStart(precision, '0').replace(/0+$/, '')
   }
-  if (parseFailed && Math.abs(milliseconds) > DATE_LIMIT_MILLISECONDS) return [0, '']
+  if (Math.abs(milliseconds) > DATE_LIMIT_MILLISECONDS || (milliseconds === DATE_LIMIT_MILLISECONDS && remainder)) {
+    return [0, '']
+  }
   return [milliseconds, remainder]
 }
 
