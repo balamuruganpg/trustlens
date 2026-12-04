@@ -21,8 +21,8 @@ BUSY_TIMEOUT_MS = int(BUSY_TIMEOUT_SECONDS * 1000)
 CASE_KIND = "case"
 CLAUSE_KIND = "clause"
 _TIMESTAMP_FRACTION = re.compile(
-    r"\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?)"
-    r"[Tt_\s]\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?[.,](\d+)"
+    r"(\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?))"
+    r"(?:[Tt_/]|\s+)(\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?)[.,](\d+)"
 )
 
 
@@ -54,8 +54,9 @@ def _history_timestamp(value: str) -> str:
     text = value.strip()
     fraction = ""
     if match := _TIMESTAMP_FRACTION.match(text):
-        fraction = match[1].rstrip("0")
-        text = text[: match.start(1) - 1] + text[match.end(1) :]
+        day, clock, digits = match.groups()
+        fraction = digits.rstrip("0")
+        text = f"{day}T{clock}{text[match.end() :]}"
     if text.endswith("z"):
         text = text[:-1] + "Z"
     try:

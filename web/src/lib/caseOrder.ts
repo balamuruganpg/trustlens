@@ -9,9 +9,11 @@ const WEEK_DAY = new RegExp(String.raw`^(${YEAR})-?W(\d{2})(?:-?([1-7]))?$`)
 // Include Python whitespace characters that ECMAScript leaves out of \s.
 const WHITESPACE = String.raw`[\s\u001c-\u001f\u0085]`
 const EDGE_WHITESPACE = new RegExp(`^${WHITESPACE}+|${WHITESPACE}+$`, 'g')
-const OFFSET = String.raw`[+-]${CLOCK}(?:[.,]\d+)?`
+const ZONE_NAME = String.raw`(?:[Gg][Mm][Tt]|[Uu][Tt][Cc]?)`
+const NAMED_UTC_SUFFIX = new RegExp(String.raw`${WHITESPACE}*${ZONE_NAME}(?:${WHITESPACE}*[+-]00(?::?00)?)?$`)
+const OFFSET = String.raw`[+-](?:${CLOCK}|\d{2}:\d)(?:[.,]\d+)?`
 const STORED_TIMESTAMP = new RegExp(
-  String.raw`^(${DAY})(?:([Tt_]|${WHITESPACE}+)(${CLOCK})([.,]\d+)?(?:${WHITESPACE}*(Z|z|${OFFSET}))?)?$`,
+  String.raw`^(${DAY})(?:([Tt_/]|${WHITESPACE}+)(${CLOCK})([.,]\d+)?(?:${WHITESPACE}*(?:(${ZONE_NAME})${WHITESPACE}*)?(Z|z|${OFFSET}))?)?$`,
 )
 const ZONELESS_TIMESTAMP = new RegExp(String.raw`^(${CALENDAR_DAY})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$`)
 const DATE_LIMIT_MILLISECONDS = 8_640_000_000_000_000
@@ -36,12 +38,14 @@ function calendarDate(date: string): string {
 }
 
 function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, signedOffsetFraction?: string] | null {
-  // Normalize named UTC suffixes before parsing the year and clock fraction.
-  const timestamp = date.replace(/(?:GMT|UTC?)(?:[+-]00:?00)?$/i, 'Z')
+  // A named zero offset also applies to a date without a clock.
+  const namedUtc = NAMED_UTC_SUFFIX.exec(date)
+  const timestamp = namedUtc ? date.slice(0, namedUtc.index) : date
   const match = STORED_TIMESTAMP.exec(timestamp)
   if (!match) return [date, 0]
 
-  const [, day, separator, clock, fraction = '', zone = ''] = match
+  const [, day, separator, clock, fraction = '', zoneName, zone = ''] = match
+  if (namedUtc && zone) return [date, 0]
   const normalizedDay = calendarDate(day)
   if (!clock) return [normalizedDay, 0]
 
@@ -53,8 +57,8 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   if (fraction && normalizedClock.length === 5) normalizedClock += ':00'
   const iso = `${normalizedDay}${dateSeparator}${normalizedClock}${fraction.replace(',', '.')}`
 
-  const offset = /^([+-]\d{2})(?::?(\d{2})(?::?(\d{2}))?)?(?:[.,](\d+))?$/.exec(zone)
-  if (!offset) return [`${iso}${zone}`, 0]
+  const offset = /^([+-]\d{2})(?::?(\d{1,2})(?::?(\d{2}))?)?(?:[.,](\d+))?$/.exec(zone)
+  if (!offset) return separator === '/' || zoneName ? [date, 0] : [`${iso}${namedUtc ? 'Z' : zone}`, 0]
 
   // Apply offset seconds and any minute carry separately from Date.parse.
   const [, zoneHour, zoneMinute = '00', zoneSecond = '00', offsetFraction] = offset
@@ -62,6 +66,9 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   const seconds = Number(zoneSecond)
   const totalSeconds = Number(zoneHour.slice(1)) * 3600 + minutes * 60 + seconds
   if (totalSeconds >= 86_400) return null
+  // Keep native parsing for in-range legacy offsets where it supplies the timestamp.
+  if (zoneName || zoneMinute.length === 1) return [date, 0]
+  if (separator === '/' && fraction.length <= 4 && minutes < 60 && seconds < 60 && !offsetFraction) return [date, 0]
   const minuteCarry = minutes >= 60 ? 60 : 0
   const normalizedMinute = String(minutes - minuteCarry).padStart(2, '0')
   const offsetSeconds = seconds + minuteCarry * 60
