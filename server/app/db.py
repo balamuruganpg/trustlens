@@ -20,7 +20,10 @@ BUSY_TIMEOUT_SECONDS = 5.0
 BUSY_TIMEOUT_MS = int(BUSY_TIMEOUT_SECONDS * 1000)
 CASE_KIND = "case"
 CLAUSE_KIND = "clause"
-_TIMESTAMP_FRACTION = re.compile(r"[Tt ]\d{2}:\d{2}:\d{2}[.,](\d+)")
+_TIMESTAMP_FRACTION = re.compile(
+    r"\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?)"
+    r"[Tt_\s]\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?[.,](\d+)"
+)
 
 
 class DatabaseBusy(Exception):
@@ -50,7 +53,7 @@ def _history_timestamp(value: str) -> str:
     """Sort stored timestamps by UTC instant, retaining all fractional digits."""
     text = value.strip()
     fraction = ""
-    if match := _TIMESTAMP_FRACTION.search(text):
+    if match := _TIMESTAMP_FRACTION.match(text):
         fraction = match[1].rstrip("0")
         text = text[: match.start(1) - 1] + text[match.end(1) :]
     if text.endswith("z"):

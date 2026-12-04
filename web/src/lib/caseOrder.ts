@@ -35,9 +35,9 @@ function calendarDate(date: string): string {
   return shift ? `${year[0]}${Math.abs(day.getUTCFullYear() + shift)}${normalized.slice(7)}` : normalized
 }
 
-function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, signedOffsetFraction?: string] {
-  // Route named UTC suffixes on expanded years through ISO normalization.
-  const timestamp = /^[+-]/.test(date) ? date.replace(/(?:UT|(?:GMT|UTC)(?:\+0000)?)$/i, 'Z') : date
+function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, signedOffsetFraction?: string] | null {
+  // Normalize named UTC suffixes before parsing the year and clock fraction.
+  const timestamp = date.replace(/(?:GMT|UTC?)(?:[+-]00:?00)?$/i, 'Z')
   const match = STORED_TIMESTAMP.exec(timestamp)
   if (!match) return [date, 0]
 
@@ -56,19 +56,20 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   const offset = /^([+-]\d{2})(?::?(\d{2})(?::?(\d{2}))?)?(?:[.,](\d+))?$/.exec(zone)
   if (!offset) return [`${iso}${zone}`, 0]
 
-  // Apply offset seconds and any legacy minute carry separately from Date.parse.
+  // Apply offset seconds and any minute carry separately from Date.parse.
   const [, zoneHour, zoneMinute = '00', zoneSecond = '00', offsetFraction] = offset
   const minutes = Number(zoneMinute)
   const seconds = Number(zoneSecond)
   const totalSeconds = Number(zoneHour.slice(1)) * 3600 + minutes * 60 + seconds
-  const carries = minutes === 60 || seconds === 60
-  if (seconds > 60 || (carries && (minutes > 60 || totalSeconds >= 86_400))) return [date, 0]
-  const offsetSeconds = seconds + (minutes === 60 ? 3600 : 0)
+  if (totalSeconds >= 86_400) return null
+  const minuteCarry = minutes >= 60 ? 60 : 0
+  const normalizedMinute = String(minutes - minuteCarry).padStart(2, '0')
+  const offsetSeconds = seconds + minuteCarry * 60
   const sign = zoneHour[0]
   // Python treats an offset with zero whole seconds as UTC even with a fraction.
   // Python truncates offset fractions to microseconds.
   const signedOffsetFraction = offsetFraction && totalSeconds !== 0 ? `${sign}${offsetFraction.slice(0, 6)}` : undefined
-  return [`${iso}${zoneHour}:${minutes === 60 ? '00' : zoneMinute}`, sign === '-' ? -offsetSeconds : offsetSeconds, signedOffsetFraction]
+  return [`${iso}${zoneHour}:${normalizedMinute}`, sign === '-' ? -offsetSeconds : offsetSeconds, signedOffsetFraction]
 }
 
 function parseBoundaryTimestamp(date: string): number {
@@ -79,7 +80,9 @@ function parseBoundaryTimestamp(date: string): number {
 }
 
 function stamp(iso: string): [milliseconds: number, remainder: string] {
-  const [normalized, offsetSeconds, signedOffsetFraction] = normalizeTimestamp(iso.replace(EDGE_WHITESPACE, ''))
+  const timestamp = normalizeTimestamp(iso.replace(EDGE_WHITESPACE, ''))
+  if (!timestamp) return [0, '']
+  const [normalized, offsetSeconds, signedOffsetFraction] = timestamp
   let remainder = ''
   // Date.parse resolves the time zone and whole milliseconds. Compare the
   // remaining digits as text so imported timestamps retain their precision.
