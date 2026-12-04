@@ -22,7 +22,9 @@ CASE_KIND = "case"
 CLAUSE_KIND = "clause"
 _TIMESTAMP_FRACTION = re.compile(
     r"(\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?))"
-    r"(?:[Tt_/]|\s+)(\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?)[.,](\d+)"
+    r"(?:\s+|\D)(\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?)"
+    # A fractional offset also needs a normalized date-clock separator.
+    r"(?:[.,](\d+)|(?=[+-]\d{2}(?::?\d{2}){0,2}[.,]\d+$))"
 )
 
 
@@ -55,7 +57,7 @@ def _history_timestamp(value: str) -> str:
     fraction = ""
     if match := _TIMESTAMP_FRACTION.match(text):
         day, clock, digits = match.groups()
-        fraction = digits.rstrip("0")
+        fraction = (digits or "").rstrip("0")
         text = f"{day}T{clock}{text[match.end() :]}"
     if text.endswith("z"):
         text = text[:-1] + "Z"
@@ -65,7 +67,7 @@ def _history_timestamp(value: str) -> str:
             offset = timestamp.utcoffset()
             has_fractional_offset = offset is not None and offset.microseconds != 0
             # Apply the offset to the clock's microseconds and keep any finer digits.
-            if has_fractional_offset and match:
+            if has_fractional_offset and fraction:
                 timestamp = timestamp.replace(microsecond=int(fraction[:6].ljust(6, "0")))
             timestamp = timestamp.astimezone(UTC).replace(tzinfo=None)
             if has_fractional_offset:
