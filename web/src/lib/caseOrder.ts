@@ -37,7 +37,7 @@ function calendarDate(date: string): string {
 
 function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, signedOffsetFraction?: string] {
   // Route named UTC suffixes on expanded years through ISO normalization.
-  const timestamp = /^[+-]/.test(date) ? date.replace(/(?:GMT|UTC)$/i, 'Z') : date
+  const timestamp = /^[+-]/.test(date) ? date.replace(/(?:UT|(?:GMT|UTC)(?:\+0000)?)$/i, 'Z') : date
   const match = STORED_TIMESTAMP.exec(timestamp)
   if (!match) return [date, 0]
 
@@ -56,16 +56,19 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   const offset = /^([+-]\d{2})(?::?(\d{2})(?::?(\d{2}))?)?(?:[.,](\d+))?$/.exec(zone)
   if (!offset) return [`${iso}${zone}`, 0]
 
-  // Date.parse takes an offset in hours and minutes. Apply any seconds separately.
+  // Apply offset seconds and any legacy minute carry separately from Date.parse.
   const [, zoneHour, zoneMinute = '00', zoneSecond = '00', offsetFraction] = offset
+  const minutes = Number(zoneMinute)
   const seconds = Number(zoneSecond)
-  if (seconds > 59) return [date, 0]
+  const totalSeconds = Number(zoneHour.slice(1)) * 3600 + minutes * 60 + seconds
+  const carries = minutes === 60 || seconds === 60
+  if (seconds > 60 || (carries && (minutes > 60 || totalSeconds >= 86_400))) return [date, 0]
+  const offsetSeconds = seconds + (minutes === 60 ? 3600 : 0)
   const sign = zoneHour[0]
   // Python treats an offset with zero whole seconds as UTC even with a fraction.
-  const zeroOffset = zoneHour.slice(1) === '00' && zoneMinute === '00' && seconds === 0
   // Python truncates offset fractions to microseconds.
-  const signedOffsetFraction = offsetFraction && !zeroOffset ? `${sign}${offsetFraction.slice(0, 6)}` : undefined
-  return [`${iso}${zoneHour}:${zoneMinute}`, sign === '-' ? -seconds : seconds, signedOffsetFraction]
+  const signedOffsetFraction = offsetFraction && totalSeconds !== 0 ? `${sign}${offsetFraction.slice(0, 6)}` : undefined
+  return [`${iso}${zoneHour}:${minutes === 60 ? '00' : zoneMinute}`, sign === '-' ? -offsetSeconds : offsetSeconds, signedOffsetFraction]
 }
 
 function parseBoundaryTimestamp(date: string): number {

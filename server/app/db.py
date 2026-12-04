@@ -20,7 +20,7 @@ BUSY_TIMEOUT_SECONDS = 5.0
 BUSY_TIMEOUT_MS = int(BUSY_TIMEOUT_SECONDS * 1000)
 CASE_KIND = "case"
 CLAUSE_KIND = "clause"
-_TIMESTAMP_FRACTION = re.compile(r"[T ]\d{2}:\d{2}:\d{2}\.(\d+)")
+_TIMESTAMP_FRACTION = re.compile(r"[Tt ]\d{2}:\d{2}:\d{2}[.,](\d+)")
 
 
 class DatabaseBusy(Exception):
@@ -58,7 +58,14 @@ def _history_timestamp(value: str) -> str:
     try:
         timestamp = datetime.fromisoformat(text)
         if timestamp.tzinfo is not None:
+            offset = timestamp.utcoffset()
+            has_fractional_offset = offset is not None and offset.microseconds != 0
+            # Apply the offset to the clock's microseconds and keep any finer digits.
+            if has_fractional_offset and match:
+                timestamp = timestamp.replace(microsecond=int(fraction[:6].ljust(6, "0")))
             timestamp = timestamp.astimezone(UTC).replace(tzinfo=None)
+            if has_fractional_offset:
+                fraction = f"{timestamp.microsecond:06d}{fraction[6:]}".rstrip("0")
     except (ValueError, OverflowError):
         return value
     return f"{timestamp.isoformat(timespec='seconds')}.{fraction}"
