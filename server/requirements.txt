@@ -1,4 +1,5 @@
 fastapi
+opentelemetry-api<1.46  # FastAPI 0.165 telemetry calls get_logger(name, version, provider); 1.46.0 rejects the extra positionals (CI run 47426418395: 142 server tests failed; 1.45.3 green on 35113209)
 uvicorn
 pytest
 httpx
