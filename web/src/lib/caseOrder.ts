@@ -20,6 +20,9 @@ const ZONE_LABEL = String.raw`${WHITESPACE}*\(.*\)`
 const NAMED_UTC_SUFFIX = new RegExp(
   String.raw`${WHITESPACE}*${UTC_ZONE_NAME}(?:${WHITESPACE}*[+-](?:0{1,4}|0{6}(?:[.,]0+)?|0{1,2}:0{1,2}(?::00(?:[.,]0+)?)?))?(${ZONE_LABEL})?$`, 's',
 )
+const UTC_PREFIXED_OFFSET = new RegExp(
+  String.raw`^(?:${DAY})(?:${WHITESPACE}+|\D|(?<!-W\d{2}-[1-7])\d)${CLOCK}${WHITESPACE}*${UTC_ZONE_NAME}${WHITESPACE}*([+-])(\d{2,})(?::${WHITESPACE}*(\d+))?(?::${WHITESPACE}*(\d{1,2}))?`, 'iu',
+)
 const OFFSET = String.raw`[+-](?:${CLOCK}|\d{2}:\d)(?:[.,]\d+)?`
 const PADDED_OFFSET = String.raw`([+-]\d+):${WHITESPACE}*(\d+)(?::${WHITESPACE}*(\d{1,2}))?([.,]\d+)?`
 const STORED_TIMESTAMP = new RegExp(
@@ -65,6 +68,14 @@ function hasOnlyZoneLabels(label: string): boolean {
 }
 
 function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, signedOffsetFraction?: string] | null {
+  // Reject an invalid GMT/UTC offset even when later zone tokens keep the main
+  // timestamp expression from matching and Date.parse would accept the string.
+  const prefixedOffset = UTC_PREFIXED_OFFSET.exec(date)
+  if (prefixedOffset) {
+    const [, , hours, minutes = '0', seconds = '0'] = prefixedOffset
+    if (Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds) >= 86_400) return null
+  }
+
   // A named zero offset also applies to a date without a clock.
   const namedUtc = NAMED_UTC_SUFFIX.exec(date)
   const utcMatch = namedUtc && hasOnlyZoneLabels(namedUtc[1] ?? '')
