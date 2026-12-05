@@ -20,11 +20,12 @@ BUSY_TIMEOUT_SECONDS = 5.0
 BUSY_TIMEOUT_MS = int(BUSY_TIMEOUT_SECONDS * 1000)
 CASE_KIND = "case"
 CLAUSE_KIND = "clause"
+_FRACTIONAL_OFFSET = r"[+-]\d{2}(?::?\d{2}){0,2}[.,]\d+"
 _TIMESTAMP_FRACTION = re.compile(
     r"(\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?))"
-    r"(?:\s+|\D|(?<=-\d{2}-\d{2})\d)(\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?)"
+    r"(?:\s+|\D|(?<!-W\d{2}-[1-7])\d)(\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?)"
     # A fractional offset also needs a normalized date-clock separator.
-    r"(?:[.,](\d+)|(?=\s*[+-]\d{2}(?::?\d{2}){0,2}[.,]\d+$))"
+    rf"(?:[.,](\d+)|(?=\s*{_FRACTIONAL_OFFSET}$))"
 )
 
 
@@ -58,7 +59,10 @@ def _history_timestamp(value: str) -> str:
     if match := _TIMESTAMP_FRACTION.match(text):
         day, clock, digits = match.groups()
         fraction = (digits or "").rstrip("0")
-        text = f"{day}T{clock}{text[match.end() :]}"
+        suffix = text[match.end() :]
+        if re.fullmatch(_FRACTIONAL_OFFSET, offset := suffix.lstrip()):
+            suffix = offset
+        text = f"{day}T{clock}{suffix}"
     if text.endswith("z"):
         text = text[:-1] + "Z"
     try:
