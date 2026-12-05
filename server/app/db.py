@@ -22,9 +22,9 @@ CASE_KIND = "case"
 CLAUSE_KIND = "clause"
 _TIMESTAMP_FRACTION = re.compile(
     r"(\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?))"
-    r"(?:\s+|\D)(\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?)"
+    r"(?:\s+|\D|(?<=-\d{2}-\d{2})\d)(\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?)"
     # A fractional offset also needs a normalized date-clock separator.
-    r"(?:[.,](\d+)|(?=[+-]\d{2}(?::?\d{2}){0,2}[.,]\d+$))"
+    r"(?:[.,](\d+)|(?=\s*[+-]\d{2}(?::?\d{2}){0,2}[.,]\d+$))"
 )
 
 

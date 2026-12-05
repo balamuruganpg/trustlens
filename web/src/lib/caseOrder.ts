@@ -9,13 +9,22 @@ const WEEK_DAY = new RegExp(String.raw`^(${YEAR})-?W(\d{2})(?:-?([1-7]))?$`)
 // Include Python whitespace characters that ECMAScript leaves out of \s.
 const WHITESPACE = String.raw`[\s\u001c-\u001f\u0085]`
 const EDGE_WHITESPACE = new RegExp(`^${WHITESPACE}+|${WHITESPACE}+$`, 'g')
-const ZONE_NAME = String.raw`(?:[Gg][Mm][Tt]|[Uu][Tt][Cc]?)`
-const NAMED_UTC_SUFFIX = new RegExp(String.raw`${WHITESPACE}*${ZONE_NAME}(?:${WHITESPACE}*[+-](?:0{1,4}|0{1,2}:0{1,2}))?$`)
+const WHITESPACE_CHARACTER = new RegExp(WHITESPACE)
+const UTC_ZONE_NAME = String.raw`(?:[Gg][Mm][Tt]|[Uu][Tt][Cc]?)`
+const NATIVE_ZONE_NAME = String.raw`[EeCcMmPp][SsDd][Tt]`
+const NATIVE_ZONE_OFFSETS: Record<string, string> = {
+  EDT: '-04', EST: '-05', CDT: '-05', CST: '-06', MDT: '-06', MST: '-07', PDT: '-07', PST: '-08',
+}
+const ZONE_LABEL = String.raw`${WHITESPACE}*\(.*\)`
+const NAMED_UTC_SUFFIX = new RegExp(
+  String.raw`${WHITESPACE}*${UTC_ZONE_NAME}(?:${WHITESPACE}*[+-](?:0{1,4}|0{1,2}:0{1,2}))?(${ZONE_LABEL})?$`, 's',
+)
 const OFFSET = String.raw`[+-](?:${CLOCK}|\d{2}:\d)(?:[.,]\d+)?`
-const PADDED_OFFSET = String.raw`[+-](\d+):${WHITESPACE}*(\d+)`
+const PADDED_OFFSET = String.raw`([+-]\d+):${WHITESPACE}*(\d+)`
 const STORED_TIMESTAMP = new RegExp(
-  String.raw`^(${DAY})(?:(${WHITESPACE}+|\D)(${CLOCK})([.,]\d+)?` +
-  String.raw`(?:${WHITESPACE}*(?:(${ZONE_NAME})${WHITESPACE}*)?(?:([Zz]|${OFFSET})|${PADDED_OFFSET})(${WHITESPACE}*\(.*\))?)?)?$`,
+  String.raw`^(${DAY})(?:(${WHITESPACE}+|\D|(?<=-\d{2}-\d{2})\d)(${CLOCK})([.,]\d+)?` +
+  String.raw`(?:${WHITESPACE}*(?:(${UTC_ZONE_NAME}|${NATIVE_ZONE_NAME})${WHITESPACE}*)?` +
+  String.raw`(?:([Zz]|${OFFSET}|${NATIVE_ZONE_NAME})|${PADDED_OFFSET})(${ZONE_LABEL})?)?)?$`,
   'su',
 )
 const ZONELESS_TIMESTAMP = new RegExp(String.raw`^(${CALENDAR_DAY})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$`)
@@ -40,19 +49,35 @@ function calendarDate(date: string): string {
   return shift ? `${year[0]}${Math.abs(day.getUTCFullYear() + shift)}${normalized.slice(7)}` : normalized
 }
 
+function hasOnlyZoneLabels(label: string): boolean {
+  // A greedy label match can also span tokens between two parenthetical labels.
+  let depth = 0
+  for (const character of label) {
+    if (character === '(') depth += 1
+    else if (character === ')') depth -= 1
+    else if (depth === 0 && !WHITESPACE_CHARACTER.test(character)) return false
+    if (depth < 0) return false
+  }
+  return depth === 0
+}
+
 function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, signedOffsetFraction?: string] | null {
   // A named zero offset also applies to a date without a clock.
   const namedUtc = NAMED_UTC_SUFFIX.exec(date)
-  const timestamp = namedUtc ? date.slice(0, namedUtc.index) : date
-  const match = STORED_TIMESTAMP.exec(timestamp)
+  const utcMatch = namedUtc && hasOnlyZoneLabels(namedUtc[1] ?? '')
+    ? STORED_TIMESTAMP.exec(date.slice(0, namedUtc.index))
+    : null
+  const match = utcMatch ?? STORED_TIMESTAMP.exec(date)
   if (!match) return [date, 0]
 
-  const [, day, separator, clock, fraction = '', zoneName, zone = '', paddedHours, paddedMinutes, label] = match
-  if (namedUtc && (zone || paddedHours)) return [date, 0]
-  // Check the range of padded or spaced offsets before passing them to Date.parse.
-  if (paddedHours) {
-    const totalSeconds = Number(paddedHours) * 3600 + Number(paddedMinutes) * 60
-    return totalSeconds >= 86_400 ? null : [date, 0]
+  const [, day, separator, clock, fraction = '', zoneName = '', rawZone = '', paddedHour, paddedMinutes, label = ''] = match
+  let zone = rawZone
+  if (paddedHour) {
+    const hours = paddedHour.slice(1)
+    if (Number(hours) * 3600 + Number(paddedMinutes) * 60 >= 86_400) return null
+    // Normalize reduced-width or spaced fields before extracting sub-millisecond digits.
+    if (hours.length > 2 || paddedMinutes.length > 2 || fraction.length <= 4) return [date, 0]
+    zone = `${paddedHour[0]}${hours.padStart(2, '0')}:${paddedMinutes.padStart(2, '0')}`
   }
   const normalizedDay = calendarDate(day)
   if (!clock) return [normalizedDay, 0]
@@ -65,8 +90,13 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   if (fraction && normalizedClock.length === 5) normalizedClock += ':00'
   const iso = `${normalizedDay}${dateSeparator}${normalizedClock}${fraction.replace(',', '.')}`
 
-  const offset = /^([+-]\d{2})(?::?(\d{1,2})(?::?(\d{2}))?)?(?:[.,](\d+))?$/.exec(zone)
-  if (!offset) return zoneName || label ? [date, 0] : [`${iso}${namedUtc ? 'Z' : zone}`, 0]
+  const nativeOffset = NATIVE_ZONE_OFFSETS[zone.toUpperCase()]
+  if (nativeOffset && (separator !== '/' || fraction.length <= 4 || zoneName)) return [date, 0]
+  const offset = /^([+-]\d{2})(?::?(\d{1,2})(?::?(\d{2}))?)?(?:[.,](\d+))?$/.exec(nativeOffset ?? zone)
+  if (!offset) {
+    if (zoneName || (utcMatch && zone) || !hasOnlyZoneLabels(label)) return [date, 0]
+    return [`${iso}${utcMatch ? 'Z' : zone}`, 0]
+  }
 
   // Apply offset seconds and any minute carry separately from Date.parse.
   const [, zoneHour, zoneMinute = '00', zoneSecond, offsetFraction] = offset
@@ -74,7 +104,8 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   const seconds = Number(zoneSecond ?? '00')
   const totalSeconds = Number(zoneHour.slice(1)) * 3600 + minutes * 60 + seconds
   if (totalSeconds >= 86_400) return null
-  if (label) return [date, 0]
+  // Check the numeric range before falling back for a second zone or a native abbreviation prefix.
+  if (utcMatch || NATIVE_ZONE_OFFSETS[zoneName.toUpperCase()] || !hasOnlyZoneLabels(label)) return [date, 0]
   // Preserve native parsing for the existing slash form with a plain hour/minute offset.
   if (
     separator === '/' && !zoneName && zoneMinute.length === 2 && minutes < 60 &&
