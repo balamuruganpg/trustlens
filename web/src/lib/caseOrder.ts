@@ -18,16 +18,16 @@ const NATIVE_ZONE_OFFSETS: Record<string, string> = {
 }
 const ZONE_LABEL = String.raw`${WHITESPACE}*\(.*\)`
 const NAMED_UTC_SUFFIX = new RegExp(
-  String.raw`${WHITESPACE}*${UTC_ZONE_NAME}(?:${WHITESPACE}*[+-](?:0{1,4}|0{1,2}:0{1,2}(?::00)?))?(${ZONE_LABEL})?$`, 's',
+  String.raw`${WHITESPACE}*${UTC_ZONE_NAME}(?:${WHITESPACE}*[+-](?:0{1,4}|0{6}(?:[.,]0+)?|0{1,2}:0{1,2}(?::00(?:[.,]0+)?)?))?(${ZONE_LABEL})?$`, 's',
 )
 const OFFSET = String.raw`[+-](?:${CLOCK}|\d{2}:\d)(?:[.,]\d+)?`
-const PADDED_OFFSET = String.raw`([+-]\d+):${WHITESPACE}*(\d+)(?:(:\d{2})([.,]\d+)?)?`
+const PADDED_OFFSET = String.raw`([+-]\d+):${WHITESPACE}*(\d+)(?::${WHITESPACE}*(\d{1,2}))?([.,]\d+)?`
 const STORED_TIMESTAMP = new RegExp(
   // Python accepts a digit separator except immediately after an extended week weekday.
   String.raw`^(${DAY})(?:(${WHITESPACE}+|\D|(?<!-W\d{2}-[1-7])\d)(${CLOCK})([.,]\d+)?` +
   String.raw`(?:${WHITESPACE}*(?:(${ZONE_PREFIX})(${ZONE_LABEL})?${WHITESPACE}*)?` +
   String.raw`(?:([Zz]|${OFFSET}|${NATIVE_ZONE_NAME})|${PADDED_OFFSET})(${ZONE_LABEL})?` +
-  String.raw`(?:${WHITESPACE}*(${NATIVE_ZONE_NAME}))?)?)?$`,
+  String.raw`((?:${WHITESPACE}*${NATIVE_ZONE_NAME})+(?:${ZONE_LABEL})?)?)?)?$`,
   'su',
 )
 const ZONELESS_TIMESTAMP = new RegExp(String.raw`^(${CALENDAR_DAY})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$`)
@@ -75,24 +75,26 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
 
   const [
     , day, separator, clock, fraction = '', zoneName = '', prefixLabel = '', rawZone = '',
-    paddedHour, paddedMinutes, paddedSeconds = '', paddedFraction = '', label = '', trailingZone,
+    paddedHour, paddedMinutes, paddedSeconds, paddedFraction = '', label = '', trailingZone,
   ] = match
   let zone = rawZone
   if (paddedHour) {
     const hours = paddedHour.slice(1)
     const minutes = Number(paddedMinutes)
-    const seconds = Number(paddedSeconds.slice(1))
+    const seconds = Number(paddedSeconds ?? '0')
     if (Number(hours) * 3600 + minutes * 60 + seconds >= 86_400) return null
     if (hours.length > 2 || paddedMinutes.length > 2) return [date, 0]
     // Native parsing still handles legacy hour/minute spellings at millisecond precision.
     if (fraction.length <= 4 && minutes < 60 && !paddedSeconds) return [date, 0]
-    zone = `${paddedHour[0]}${hours.padStart(2, '0')}:${paddedMinutes.padStart(2, '0')}${paddedSeconds}${paddedFraction}`
+    const normalizedSeconds = paddedSeconds ? `:${paddedSeconds.padStart(2, '0')}` : ''
+    zone = `${paddedHour[0]}${hours.padStart(2, '0')}:${paddedMinutes.padStart(2, '0')}${normalizedSeconds}${paddedFraction}`
   }
   const normalizedDay = calendarDate(day)
   if (!clock) return [normalizedDay, 0]
 
   // Date.parse can reinterpret space-separated expanded years and years below 100.
-  const dateSeparator = separator === ' ' && normalizedDay === day && day.length === 10 && !day.startsWith('00') ? ' ' : 'T'
+  const nativeCalendarDate = normalizedDay === day && day.length === 10 && !day.startsWith('00')
+  const dateSeparator = separator === ' ' && nativeCalendarDate ? ' ' : 'T'
   let normalizedClock = clock.replace(/^(\d{2})(\d{2})?(\d{2})?$/, (_, hour: string, minute = '00', second = '00') => (
     `${hour}:${minute}:${second}`
   ))
@@ -100,8 +102,8 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   const iso = `${normalizedDay}${dateSeparator}${normalizedClock}${fraction.replace(',', '.')}`
 
   const nativeOffset = NATIVE_ZONE_OFFSETS[zone.toUpperCase()]
-  const earlyYear = /^(?:00\d{2}|\+0000\d{2})-/.test(normalizedDay)
-  if (nativeOffset && (zoneName || (fraction.length <= 4 && !earlyYear))) return [date, 0]
+  const useNativeZone = fraction.length <= 4 && nativeCalendarDate && !/^[Tt]$/.test(separator)
+  if (nativeOffset && (zoneName || useNativeZone)) return [date, 0]
   const offset = /^([+-]\d{2})(?::?(\d{1,2})(?::?(\d{2}))?)?(?:[.,](\d+))?$/.exec(nativeOffset ?? zone)
   if (!offset) {
     if (zoneName || trailingZone || (utcMatch && zone) || !hasOnlyZoneLabels(label)) return [date, 0]
@@ -115,9 +117,9 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   const totalSeconds = Number(zoneHour.slice(1)) * 3600 + minutes * 60 + seconds
   if (totalSeconds >= 86_400) return null
   // Check the numeric range before deferring to native parsing for multiple zone tokens.
-  if (utcMatch || trailingZone || zoneName.toUpperCase() === 'Z') return [date, 0]
+  if (utcMatch || trailingZone || (zoneName.toUpperCase() === 'Z' && !prefixLabel)) return [date, 0]
   const nativePrefix = NATIVE_ZONE_OFFSETS[zoneName.toUpperCase()]
-  if (nativePrefix && (fraction.length <= 4 || !(prefixLabel || label))) return [date, 0]
+  if (nativePrefix && !(prefixLabel || label)) return [date, 0]
   if (!hasOnlyZoneLabels(prefixLabel) || !hasOnlyZoneLabels(label)) return [date, 0]
   // Preserve native parsing for the existing slash form with a plain hour/minute offset.
   if (
