@@ -13,9 +13,11 @@ const EDGE_WHITESPACE = new RegExp(`^${WHITESPACE}+|${WHITESPACE}+$`, 'g')
 const ALL_WHITESPACE = new RegExp(WHITESPACE, 'g')
 const WHITESPACE_CHARACTER = new RegExp(WHITESPACE)
 const FIELD_GAP = `${WHITESPACE}*`
-const BETWEEN_DIGITS = new RegExp(String.raw`(?<=\d)${WHITESPACE}+(?=\d)`, 'gu')
-// In the offset and fraction scan, '(' marks a comment gap between digits.
+// '(' marks a comment between digits, right after an offset sign, or inside a fraction.
+const MARKED_GAP = new RegExp(String.raw`(?<=\d|[+-]|[.,])${WHITESPACE}+(?=\d)`, 'gu')
 const DIGIT_GAP = String.raw`\(*`
+// A comment mark or real whitespace between a sign or decimal point and the next digit.
+const COMMENT_MARK = String.raw`(?:${WHITESPACE}|\()*`
 const DIGIT_RUN = String.raw`\d(?:${DIGIT_GAP}\d)*`
 const OFFSET_DIGIT_PAIR = String.raw`\d${DIGIT_GAP}\d`
 const SHORT_OFFSET_FIELD = String.raw`\d(?:${DIGIT_GAP}\d)?`
@@ -35,9 +37,10 @@ const NAMED_UTC_SUFFIX = new RegExp(
 )
 // The last GMT/UTC/UT/Z offset wins. Seconds count only when the field is one or two digits,
 // so a longer trailing number is not read as part of the offset.
-const PREFIXED_OFFSET = String.raw`([+-])${FIELD_GAP}(${DIGIT_RUN})` +
+const PREFIXED_OFFSET = String.raw`([+-])${COMMENT_MARK}(${DIGIT_RUN})` +
   String.raw`(?:${FIELD_GAP}:${FIELD_GAP}(${DIGIT_RUN})` +
-  String.raw`(?:${FIELD_GAP}:${FIELD_GAP}(${SHORT_OFFSET_FIELD})(?!${DIGIT_GAP}\d))?)?(?:[.,]\d+)?`
+  String.raw`(?:${FIELD_GAP}:${FIELD_GAP}(${SHORT_OFFSET_FIELD})(?!${DIGIT_GAP}\d))?)?` +
+  String.raw`(?:[.,]${COMMENT_MARK}${DIGIT_RUN})?`
 const UTC_OFFSET_PREFIX = new RegExp(
   String.raw`(?<![A-Za-z])${PREFIXED_UTC_ZONE}${WHITESPACE}*${PREFIXED_OFFSET}`, 'gu',
 )
@@ -56,7 +59,7 @@ const SHORT_COLON_OFFSET = `${SHORT_OFFSET_FIELD}:${SHORT_OFFSET_FIELD}`
 const SHORT_OFFSET = `${OFFSET_DIGIT_PAIR}(?:${DIGIT_GAP}${OFFSET_DIGIT_PAIR})?|${SHORT_COLON_OFFSET}`
 const OFFSET_WITH_SECONDS = `${OFFSET_DIGIT_PAIR}(?:${DIGIT_GAP}${OFFSET_DIGIT_PAIR}){2}|${SHORT_COLON_OFFSET}:${SHORT_OFFSET_FIELD}`
 const UNPREFIXED_OFFSET_SUFFIX = new RegExp(
-  String.raw`^([+-])${FIELD_GAP}((${OFFSET_WITH_SECONDS})(?:[.,]\d+)?|${SHORT_OFFSET})` +
+  String.raw`^([+-])${COMMENT_MARK}((?:(${OFFSET_WITH_SECONDS})|${SHORT_OFFSET})(?:[.,]\d+)?)` +
   String.raw`(?:${WHITESPACE}*(${UTC_ZONE_LIST}))?$`, 'u',
 )
 const PADDED_OFFSET = String.raw`([+-]\d+):${WHITESPACE}*(\d+)(?::${WHITESPACE}*(\d{1,2}))?([.,]\d+)?`
@@ -64,24 +67,26 @@ const PADDED_OFFSET = String.raw`([+-]\d+):${WHITESPACE}*(\d+)(?::${WHITESPACE}*
 const CLOCK_SEPARATOR = String.raw`${WHITESPACE}+|\D|(?<!-W\d{2}-[1-7])\d`
 const CLOCK_PREFIX = new RegExp(String.raw`^(${DAY})(${CLOCK_SEPARATOR})${CLOCK}([.,]\d+)?`, 'u')
 const COMMENTED_DIGIT_PAIR = String.raw`\d${FIELD_GAP}\d`
+const COMMENTED_YEAR = String.raw`\d(?:${FIELD_GAP}\d){3}`
 const DAY_WITH_WHITESPACE = String.raw`${YEAR}(?:${FIELD_GAP}-${FIELD_GAP}\d{2}${FIELD_GAP}-${FIELD_GAP}\d{2}|` +
-  String.raw`${FIELD_GAP}${COMMENTED_DIGIT_PAIR}${FIELD_GAP}${COMMENTED_DIGIT_PAIR}|` +
   String.raw`${FIELD_GAP}-${FIELD_GAP}W${FIELD_GAP}${COMMENTED_DIGIT_PAIR}(?:${FIELD_GAP}-${FIELD_GAP}[1-7])?|` +
-  String.raw`${FIELD_GAP}W${FIELD_GAP}${COMMENTED_DIGIT_PAIR}(?:${FIELD_GAP}[1-7])?)`
+  String.raw`${FIELD_GAP}W${FIELD_GAP}${COMMENTED_DIGIT_PAIR}(?:${FIELD_GAP}[1-7])?)|` +
+  String.raw`${COMMENTED_YEAR}${FIELD_GAP}${COMMENTED_DIGIT_PAIR}${FIELD_GAP}${COMMENTED_DIGIT_PAIR}`
 const COMMENTED_CLOCK_PREFIX = new RegExp(
   String.raw`^(${DAY_WITH_WHITESPACE})(${WHITESPACE}*[Tt/._]${WHITESPACE}*|${CLOCK_SEPARATOR})` +
   String.raw`${CLOCK}([.,]\d+)?`, 'u',
 )
+const LEGACY_DOT_DAY = String.raw`\d(?:${FIELD_GAP}\d)?(?!\d)`
 const LEGACY_CLOCK_PREFIX = new RegExp(
-  String.raw`^(\d{4}(?:${FIELD_GAP}\.${FIELD_GAP}\d{1,2}${FIELD_GAP}\.${FIELD_GAP}\d{1,2}|` +
+  String.raw`^(\d{4}(?:${FIELD_GAP}\.${FIELD_GAP}\d{1,2}${FIELD_GAP}\.${FIELD_GAP}${LEGACY_DOT_DAY}|` +
   String.raw`${FIELD_GAP}/${FIELD_GAP}\d{1,2}${FIELD_GAP}/${FIELD_GAP}\d{1,2}))` +
-  String.raw`(${FIELD_GAP}[./]${FIELD_GAP}|${WHITESPACE}+)${CLOCK}`, 'u',
+  String.raw`(${FIELD_GAP}[./]${FIELD_GAP}|${WHITESPACE}+)${CLOCK}([.,]\d+)?`, 'u',
 )
 const MONTH_NAME = String.raw`\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[A-Za-z]*\b`
 const MONTH_NAME_CLOCK_PREFIX = new RegExp(
   String.raw`^((?=[^:]*${MONTH_NAME})[^:]+?)(${WHITESPACE}+)\d{1,2}:\d{2}(?::\d{2})?([.,]\d+)?`, 'iu',
 )
-const COMMENTED_CLOCK_FRACTION = new RegExp(String.raw`^[.,]${FIELD_GAP}${DIGIT_RUN}`, 'u')
+const COMMENTED_CLOCK_FRACTION = new RegExp(String.raw`^[.,]${COMMENT_MARK}${DIGIT_RUN}`, 'u')
 const DATE_ONLY = new RegExp(String.raw`^(?:${DAY})$`, 'u')
 const COMMENTED_DATE_ONLY = new RegExp(`^${DAY_WITH_WHITESPACE}$`, 'u')
 const STORED_TIMESTAMP = new RegExp(
@@ -167,6 +172,21 @@ function prefixedOffsetSeconds(hourField: string, minuteField?: string, secondFi
   return hours * 3600 + minuteValue * 60 + Number(withoutDigitGaps(secondField ?? '0'))
 }
 
+const MONTH_NUMBERS: Record<string, string> = {
+  jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+  jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
+}
+
+function monthNameToIso(day: string): string | null {
+  // Six-digit named offsets are not a native month-name spelling. The stored parser reads them on ISO days.
+  const match = /^(\d{1,2}) ([A-Za-z]+) (\d{4})$/.exec(day)
+  if (!match) return null
+  const month = MONTH_NUMBERS[match[2].slice(0, 3).toLowerCase()]
+  const dayOfMonth = Number(match[1])
+  if (!month || dayOfMonth < 1 || dayOfMonth > 31) return null
+  return `${match[3]}-${month}-${String(dayOfMonth).padStart(2, '0')}`
+}
+
 function normalizeCommentsAndZones(
   date: string, uncommented: string, marked: string, finalOffset: RegExpExecArray | undefined,
 ): string {
@@ -197,11 +217,11 @@ function normalizeCommentsAndZones(
   const splitFraction = hasComments
     ? COMMENTED_CLOCK_FRACTION.exec(marked.slice(fractionStart))?.[0] ?? ''
     : ''
+  const dayComment = date.slice(0, day.length) !== day
   const fractionComment = date.slice(fractionStart, fractionStart + splitFraction.length) !== splitFraction
-  if (!isoClock && !monthNameClock && !fractionComment) return date
+  if (!isoClock && !monthNameClock && !fractionComment && !dayComment) return date
   const fraction = fractionComment ? withoutDigitGaps(splitFraction).replace(ALL_WHITESPACE, '') : contiguousFraction
   const clockEnd = fractionStart + (fractionComment ? splitFraction.length : contiguousFraction.length)
-  const dayComment = date.slice(0, day.length) !== day
   const clockComment = dayComment || fractionComment || date.slice(day.length, clockStart) !== separator
   if (!plainClock && !monthNameClock && !clockComment) return date
   const clockSuffix = date.slice(clockEnd)
@@ -220,7 +240,6 @@ function normalizeCommentsAndZones(
     UNPREFIXED_OFFSET_SUFFIX.exec(marked.slice(clockEnd).replace(EDGE_WHITESPACE, '')) ?? []
   const recoverUnprefixed = suffixComment && unprefixedOffset &&
     (withSeconds || tClock || earlyCalendar || unprefixedOffset.includes('(') || !Number.isFinite(Date.parse(date)))
-  if (monthNameClock && (!recoverUnprefixed || withSeconds)) return date
   if (unprefixedOffset && (trailingZones || recoverUnprefixed)) {
     normalizedSuffix = ` ${sign}${withoutDigitGaps(unprefixedOffset)}${trailingZones ? ' GMT' : ''}`
     recoverCalendar ||= suffixComment && earlyCalendar
@@ -232,6 +251,8 @@ function normalizeCommentsAndZones(
     recoverCalendar = true
   }
 
+  let recoveredCommentedNamed = false
+  let monthNameOffsetNeedsIso = false
   if (finalOffset && finalOffset.index >= clockEnd) {
     const beforeOffset = marked.slice(clockEnd, finalOffset.index)
     const loneOffset = !beforeOffset.replace(EDGE_WHITESPACE, '')
@@ -246,6 +267,7 @@ function normalizeCommentsAndZones(
       const offsetEnd = finalOffset.index + offset.length
       const afterOffset = uncommented.slice(offsetEnd).replace(EDGE_WHITESPACE, '')
       const commentInOffset = date.slice(finalOffset.index, offsetEnd) !== offset
+      const commentAfterOffset = date.slice(offsetEnd) !== uncommented.slice(offsetEnd)
       const recoverCommentedOffset = supportedOffset && commentInOffset && (earlyCalendar || offset.includes('('))
       const rewriteSignedZ = /^[Zz]/.test(offset) && (fraction.length > 4 || hasOffsetSeconds ||
         (hasShortFields && (tClock || (commentInOffset && !Number.isFinite(Date.parse(date))))))
@@ -261,27 +283,43 @@ function normalizeCommentsAndZones(
           // Give the stored parser only the winning offset, with padding for H and HMM.
           normalizedSuffix = ` ${winningZone.replace(/[+-](?=\d(?:\d{2})?$)/, '$&0')}`
         }
-        recoverCalendar ||= commentBeforeOffset || recoverCommentedOffset
+        if (monthNameClock && recoverCommentedOffset) {
+          recoveredCommentedNamed = true
+          // Native month-name parsing rejects HHMMSS and fractional named offsets.
+          if (hasOffsetSeconds || /[.,]/.test(offset)) monthNameOffsetNeedsIso = true
+        }
+        recoverCalendar ||= commentBeforeOffset || recoverCommentedOffset || (trailingUtc && commentAfterOffset)
       }
     }
   }
-  if (!clockComment && normalizedSuffix === clockSuffix) return date
+  // Keep a month-name clock on the native path unless a comment split its fraction or named offset.
+  if (
+    monthNameClock && !fractionComment && !recoveredCommentedNamed &&
+    (!recoverUnprefixed || withSeconds)
+  ) return date
+  const isoDay = monthNameOffsetNeedsIso ? monthNameToIso(normalizedDay) : null
+  const calendarDay = isoDay ?? normalizedDay
+  if (!clockComment && !isoDay && normalizedSuffix === clockSuffix) return date
   // Preserve native calendar interpretation for legacy early or expanded zoned dates at millisecond precision.
   if (
-    normalizedSuffix && (normalizedDay.length !== 10 || normalizedDay.startsWith('00')) && fraction.length <= 4 &&
-    !dayComment && !(recoverCalendar && ISO_CALENDAR_DAY.test(normalizedDay)) && Number.isFinite(Date.parse(date))
+    normalizedSuffix && (calendarDay.length !== 10 || calendarDay.startsWith('00')) && fraction.length <= 4 &&
+    !dayComment && !fractionComment && !(recoverCalendar && ISO_CALENDAR_DAY.test(calendarDay)) &&
+    Number.isFinite(Date.parse(date))
   ) return date
 
-  const normalizedClock = clockComment
-    ? `${normalizedDay}${normalizedSeparator}${date.slice(clockStart, fractionStart)}${fraction}`
-    : dayAndClock
+  const clockBody = `${date.slice(clockStart, fractionStart)}${fraction}`
+  const normalizedClock = isoDay
+    ? `${isoDay} ${clockBody}`
+    : clockComment
+      ? `${calendarDay}${normalizedSeparator}${clockBody}`
+      : dayAndClock
   return `${normalizedClock}${normalizedSuffix}`
 }
 
 function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, signedOffsetFraction?: string] | null {
   const uncommented = maskParentheticals(date)
   // Mark only gaps containing a comment and keep indices aligned with the original clock and zone.
-  const marked = date === uncommented ? uncommented : uncommented.replace(BETWEEN_DIGITS, (gap, index: number) =>
+  const marked = date === uncommented ? uncommented : uncommented.replace(MARKED_GAP, (gap, index: number) =>
     date.slice(index, index + gap.length) === gap ? gap : '('.repeat(gap.length),
   )
   let finalOffset: RegExpExecArray | undefined
