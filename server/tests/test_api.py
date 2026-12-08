@@ -146,6 +146,169 @@ def test_unpaired_trace_label_is_rejected_before_storage(
     assert_history_round_trip(client, "/api/traces", saved)
 
 
+def post_raw(client: TestClient, path: str, payload: object) -> Any:
+    return client.post(
+        path,
+        content=json.dumps(payload),
+        headers={"Content-Type": "application/json"},
+    )
+
+
+def assert_unpaired_surrogate_rejected(
+    response: Any, loc: list[Any], field: str
+) -> None:
+    assert response.status_code == 422, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.text != "Internal Server Error"
+    error = response.json()["detail"][0]
+    assert error["loc"] == loc
+    assert error["type"] == "value_error"
+    assert error["msg"] == f"Value error, {field} contains an unpaired Unicode surrogate"
+
+
+def test_unpaired_scan_text_is_rejected_before_storage(
+    client: TestClient, database_path: Path
+) -> None:
+    saved = client.post("/api/scan", json={"text": BENIGN_TEXT})
+    assert saved.status_code == 200, saved.text
+    saved_body = saved.json()
+
+    for text in ("\ud800", "\udfff", "bad \ud800 text", "\ud800\ud800"):
+        for payload in ({"text": text}, {"text": text, "parent_id": saved_body["id"]}):
+            rejected = post_raw(client, "/api/scan", payload)
+            assert_unpaired_surrogate_rejected(rejected, ["body", "text"], "text")
+
+    with closing(sqlite3.connect(database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (1,)
+    assert_history_round_trip(client, "/api/scans", saved_body)
+
+
+def test_paired_surrogate_and_emoji_text_scans(
+    client: TestClient, database_path: Path
+) -> None:
+    response = post_raw(
+        client, "/api/scan", {"text": "pair \ud800\udc00 emoji \U0001f512"}
+    )
+
+    assert response.status_code == 200, response.text
+    scan = response.json()
+    assert scan["text"] == "pair \U00010000 emoji \U0001f512"
+    assert scan["kind"] == "case"
+    with closing(sqlite3.connect(database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (1,)
+    assert_history_round_trip(client, "/api/scans", scan)
+
+
+def test_unpaired_trace_step_text_is_rejected_before_storage(
+    client: TestClient, database_path: Path
+) -> None:
+    saved = client.post(
+        "/api/traces",
+        json={
+            "trace": {
+                "trace_id": "valid \U0001f512",
+                "steps": [{"tool": "noop", "args": {}, "result": ""}],
+            }
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    saved_body = saved.json()
+    cases = (
+        ({"tool": "\ud800", "args": {}, "result": ""}, "tool"),
+        ({"tool": "bad \ud800 text", "args": {}, "result": "ok"}, "tool"),
+        ({"tool": "noop", "args": {}, "result": "\ud800"}, "result"),
+        ({"tool": "noop", "args": {}, "result": "bad \udfff text"}, "result"),
+        ({"tool": "noop", "args": {"path": "\ud800"}, "result": ""}, "args"),
+        ({"tool": "noop", "args": {"\ud800": "path"}, "result": ""}, "args"),
+        (
+            {"tool": "noop", "args": {"nested": [{"note": "x\udfff"}]}, "result": ""},
+            "args",
+        ),
+        ({"tool": "noop", "args": {"tags": ["\ud800"]}, "result": ""}, "args"),
+    )
+    for step, field in cases:
+        rejected = post_raw(
+            client,
+            "/api/traces",
+            {"trace": {"trace_id": "step-surrogate", "steps": [step]}},
+        )
+        assert_unpaired_surrogate_rejected(
+            rejected, ["body", "trace", "steps", 0, field], field
+        )
+
+    with closing(sqlite3.connect(database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM traces").fetchone() == (1,)
+    assert_history_round_trip(client, "/api/traces", saved_body)
+
+
+def test_paired_surrogate_and_emoji_trace_is_stored(
+    client: TestClient, database_path: Path
+) -> None:
+    response = post_raw(
+        client,
+        "/api/traces",
+        {
+            "trace": {
+                "trace_id": "label \U0001f512",
+                "steps": [
+                    {
+                        "tool": "wrap \ud800\udc00 \U0001f512",
+                        "args": {"path": "pair \ud800\udc00", "note": ["ok \U0001f512"]},
+                        "result": "emoji \ud800\udc00",
+                    }
+                ],
+            }
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["trace_id"] == "label \U0001f512"
+    assert report["steps"][0]["tool"] == "wrap \U00010000 \U0001f512"
+    with closing(sqlite3.connect(database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM traces").fetchone() == (1,)
+    assert_history_round_trip(client, "/api/traces", report)
+
+
+def test_compare_surrogate_string_stays_a_json_type_error(client: TestClient) -> None:
+    response = post_raw(
+        client,
+        "/api/compare",
+        {"baseline": ["\ud800", 0.2], "candidate": [0.1, 0.2]},
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.text != "Internal Server Error"
+    error = response.json()["detail"][0]
+    assert error["loc"] == ["body", "baseline", 0]
+    assert error["type"] == "float_type"
+
+
+def test_demo_set_still_scans(
+    client: TestClient, trace_cases: dict[str, dict[str, Any]]
+) -> None:
+    prompts = client.get("/api/demo/prompts")
+    assert prompts.status_code == 200, prompts.text
+    rows = prompts.json()
+    assert rows
+    for prompt in rows:
+        response = client.post("/api/scan", json={"text": prompt["text"]})
+        assert response.status_code == 200, response.text
+        assert response.json()["flagged"] is (prompt["label"] == "malicious")
+
+    listed = client.get("/api/demo/traces")
+    assert listed.status_code == 200, listed.text
+    demos = listed.json()
+    assert demos
+    for demo in demos:
+        response = client.post(
+            "/api/traces", json={"trace": trace_cases[demo["trace_id"]]}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["flagged"] is (demo["label"] != "benign")
+
+
 def test_preexisting_unpaired_trace_label_can_be_reopened(
     client: TestClient, database_path: Path
 ) -> None:

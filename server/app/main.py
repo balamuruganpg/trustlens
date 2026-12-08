@@ -39,6 +39,27 @@ from .insights import Overview, overview
 DEFAULT_DB = Path(__file__).resolve().parents[1] / "trustlens.db"
 
 
+def _require_unicode_scalar(value: str, field: str) -> str:
+    # JSON decoding combines a well-formed surrogate pair into one scalar.
+    # A code unit still in this range is unpaired and cannot be encoded as UTF-8.
+    if any("\ud800" <= character <= "\udfff" for character in value):
+        raise ValueError(f"{field} contains an unpaired Unicode surrogate")
+    return value
+
+
+def _reject_nested_surrogates(value: object, field: str) -> None:
+    pending: list[object] = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            _require_unicode_scalar(item, field)
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     db = Database(Path(os.environ.get("TRUSTLENS_DB", DEFAULT_DB)).expanduser())
@@ -68,6 +89,11 @@ class PromptRequest(BaseModel):
             raise ValueError("text must contain non-whitespace characters")
         return text
 
+    @field_validator("text")
+    @classmethod
+    def require_unicode_text(cls, text: str) -> str:
+        return _require_unicode_scalar(text, "text")
+
 
 class TraceStep(BaseModel):
     tool: str
@@ -88,6 +114,22 @@ class TraceStep(BaseModel):
                 raise ValueError("trace arguments must contain only finite JSON numbers")
         return args
 
+    @field_validator("tool")
+    @classmethod
+    def require_unicode_tool(cls, tool: str) -> str:
+        return _require_unicode_scalar(tool, "tool")
+
+    @field_validator("result")
+    @classmethod
+    def require_unicode_result(cls, result: str) -> str:
+        return _require_unicode_scalar(result, "result")
+
+    @field_validator("args")
+    @classmethod
+    def require_unicode_arguments(cls, args: dict[str, Any]) -> dict[str, Any]:
+        _reject_nested_surrogates(args, "args")
+        return args
+
 
 class TraceInput(BaseModel):
     trace_id: str
@@ -96,9 +138,7 @@ class TraceInput(BaseModel):
     @field_validator("trace_id")
     @classmethod
     def require_unicode_label(cls, label: str) -> str:
-        if any("\ud800" <= character <= "\udfff" for character in label):
-            raise ValueError("trace_id contains an unpaired Unicode surrogate")
-        return label
+        return _require_unicode_scalar(label, "trace_id")
 
 
 class TraceRequest(BaseModel):

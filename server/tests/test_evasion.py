@@ -1,5 +1,9 @@
 """Evasion Lab endpoints against the real PromptWarden engine."""
 
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -46,6 +50,48 @@ def test_specimens_reject_blank_text(client: TestClient, text: str) -> None:
     response = client.post("/api/evasion/specimens", json={"text": text})
 
     assert response.status_code == 422
+
+
+def test_specimens_reject_unpaired_surrogate(
+    client: TestClient, database_path: Path
+) -> None:
+    before = client.get("/api/scans")
+    assert before.status_code == 200, before.text
+
+    for text in ("\ud800", "\udfff", "bad \ud800 text", "\ud800\ud800"):
+        rejected = client.post(
+            "/api/evasion/specimens",
+            content=json.dumps({"text": text}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.headers["content-type"].startswith("application/json")
+        assert rejected.text != "Internal Server Error"
+        error = rejected.json()["detail"][0]
+        assert error["loc"] == ["body", "text"]
+        assert error["type"] == "value_error"
+        assert error["msg"] == "Value error, text contains an unpaired Unicode surrogate"
+
+    assert client.get("/api/scans").json() == before.json()
+    with closing(sqlite3.connect(database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM traces").fetchone() == (0,)
+
+
+def test_specimens_accept_paired_surrogate_and_emoji(client: TestClient) -> None:
+    before = client.get("/api/scans")
+    assert before.status_code == 200, before.text
+    response = client.post(
+        "/api/evasion/specimens",
+        content=json.dumps({"text": "pair \ud800\udc00 emoji \U0001f512"}),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["original"]["text"] == "pair \U00010000 emoji \U0001f512"
+    assert [variant["operator"] for variant in body["variants"]] == list(OPERATOR_NAMES)
+    assert client.get("/api/scans").json() == before.json()
 
 
 def test_ledger_matches_live_scans_of_the_demo_set(
