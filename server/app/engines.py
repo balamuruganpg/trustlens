@@ -1,0 +1,968 @@
+"""Adapters for the PromptWarden and AgentSentinel scanning APIs."""
+
+import math
+import posixpath
+import re
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, replace
+from itertools import pairwise
+from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
+
+try:
+    from promptwarden import Warden
+except ImportError:
+    Warden = None
+
+try:
+    from agentsentinel import Sentinel
+    from agentsentinel._shell import (
+        _CURL_PAYLOAD,
+        _CURL_VALUES,
+        _READERS,
+        _WGET_PAYLOAD,
+        _WGET_VALUES,
+        SHELL_TOOLS,
+        ShellScope,
+        _command_copies,
+        _command_inputs,
+        _command_transfers,
+        _Dirs,
+        _execution_tokens,
+        _file_source,
+        _mask_process_substitutions,
+        _note_generated_file,
+        _parse_list,
+        _Pipeline,
+        _reader_operands,
+        _run_list,
+        _run_simple,
+        _run_text,
+        _substituted_reads,
+        _textual_expansions,
+        _write_destinations,
+        activate_scope,
+        command_arguments,
+        remember_file,
+        restore_scope,
+        shell_git_push_remotes,
+        unwrap_command,
+    )
+    from agentsentinel.classifier import extract_features
+    from agentsentinel.rules import (
+        _DIRECTORY_FIELDS,
+        _ENCODED,
+        _FILENAME_FIELDS,
+        _SECRET_BLOB_MAX,
+        _SECRET_BLOB_MIN,
+        _SECRET_IDENTIFIER,
+        READ_TOOLS,
+        RULES,
+        SEND_TOOLS,
+        _directory_for_step,
+        _field_rows,
+        _literal_external_transfer,
+        _literal_remote_external,
+        _path_candidates,
+        _path_is_sensitive,
+        _sensitive_read,
+        _write_bodies,
+        evaluate_rules,
+        has_external_destination,
+        is_destructive,
+        is_send,
+    )
+    from agentsentinel.trace import _one_step
+except ImportError:
+    Sentinel = None
+
+if TYPE_CHECKING:
+    from agentsentinel.trace import Step
+
+
+@dataclass(frozen=True)
+class Evidence:
+    score: float
+    flagged: bool
+    categories: tuple[str, ...]
+    signals: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class StepAnnotation:
+    index: int
+    tool: str
+    risk: float
+    signals: list[str]
+
+
+@dataclass(frozen=True)
+class TraceEvidence(Evidence):
+    steps: list[StepAnnotation]
+
+
+class EngineUnavailable(RuntimeError):
+    pass
+
+
+class InvalidFileReference(ValueError):
+    pass
+
+
+def available() -> dict[str, bool]:
+    return {"promptwarden": Warden is not None, "agentsentinel": Sentinel is not None}
+
+
+def scan_prompt(text: str) -> Evidence:
+    if Warden is None:
+        raise EngineUnavailable("PromptWarden is unavailable")
+    report = Warden().scan(text)
+    return Evidence(report.score, report.flagged, report.categories, report.signals)
+
+
+def scan_trace(trace: dict[str, Any], tools: list[str]) -> TraceEvidence:
+    if Sentinel is None:
+        raise EngineUnavailable("AgentSentinel is unavailable")
+    # The public report has one score for the whole trace. Step risk needs the
+    # fitted model that produced the classifier half of that score.
+    scanner = Sentinel()
+    report = scanner.scan(trace)
+    return TraceEvidence(
+        report.score,
+        report.flagged,
+        report.categories,
+        report.signals,
+        _annotate_trace(trace, tools, set(report.signals), scanner._model),
+    )
+
+
+def _trace_steps(
+    raw_steps: list[dict[str, Any]],
+) -> Iterator[tuple[int, "Step", dict[str, Any]]]:
+    """Keep source arguments and top-level positions during engine normalization."""
+    pending = list(reversed(list(enumerate(raw_steps))))
+    while pending:
+        index, raw = pending.pop()
+        if not isinstance(raw, dict) or (step := _one_step(raw)) is None:
+            continue
+        args = raw.get("args", {})
+        yield index, step, args
+        children = args.get("steps")
+        if isinstance(children, list):
+            pending.extend((index, child) for child in reversed(children))
+
+
+def _annotate_trace(
+    trace: dict[str, Any],
+    tools: list[str],
+    signals: set[str],
+    model: Any,
+) -> list[StepAnnotation]:
+    """Attribute AgentSentinel evidence to the input step that produced it.
+
+    Rule signals attach to the steps whose content makes the rule fire, each
+    with that rule's weight. A step's rule risk is the sum of those weights,
+    capped at 1. An earlier read joins an ordered exfil flow when a later
+    send carries its bytes or a recorded copy of them.
+
+    Classifier ``feature:tool:`` and ``feature:length:`` signals stay on the
+    trace. A shared tool name is not evidence that this step caused the
+    verdict, so those features do not copy the trace score onto the step.
+    ``feature:family:`` and ``feature:bigram:`` are labels on the steps that
+    exhibit them. They do not carry the trace score either.
+
+    When the classifier probability is at or above its own threshold, a step
+    also receives the drop in that probability from removing the step. Step
+    risk is the greater of the rule sum and that drop, capped at 1. A step
+    with no local evidence has risk 0.
+    """
+    rows = tuple(_trace_steps(trace["steps"]))
+    for _, step, _ in rows:
+        if step.family_name in READ_TOOLS or step.family_name == "file_write":
+            for path in _path_candidates(step):
+                _local_file_url(path)
+    if not rows:
+        return [StepAnnotation(index, tool, 0.0, []) for index, tool in enumerate(tools)]
+
+    positions, steps, arguments = zip(*rows, strict=True)
+    rule_evidence: list[dict[str, float]] = [{} for _ in steps]
+    _add_rule_evidence(steps, arguments, signals, rule_evidence)
+    if not signals and not any(rule_evidence):
+        return [StepAnnotation(index, tool, 0.0, []) for index, tool in enumerate(tools)]
+    labels = _feature_labels(steps, signals)
+    margins = _classifier_margins(steps, model)
+
+    risks = [0.0] * len(tools)
+    attributed: list[set[str]] = [set() for _ in tools]
+    for position, rules, label_names, margin in zip(
+        positions, rule_evidence, labels, margins, strict=True
+    ):
+        rule_risk = min(1.0, math.fsum(rules.values())) if rules else 0.0
+        # The leave-one-out margin measures how much the trace verdict depends
+        # on this step's presence, which includes pure sequence effects (an
+        # early benign step anchors the bigrams the classifier reads). Margin
+        # may amplify a step that carries local evidence; it must not create
+        # heat on a step with none, or the Theater pauses on innocent steps.
+        if rules or label_names:
+            risk = min(1.0, max(rule_risk, margin))
+        else:
+            risk = rule_risk
+        risks[position] = max(risks[position], risk)
+        attributed[position].update(set(rules) | label_names)
+
+    return [
+        StepAnnotation(index, tool, risks[index], sorted(attributed[index]))
+        for index, tool in enumerate(tools)
+    ]
+
+
+def _feature_labels(steps: "tuple[Step, ...]", signals: set[str]) -> list[set[str]]:
+    """Family and bigram features the full scan emitted, on the steps that show them."""
+    labels: list[set[str]] = [set() for _ in steps]
+    wanted: set[str] = set()
+    for signal in signals:
+        if not signal.startswith("feature:"):
+            continue
+        name = signal.removeprefix("feature:")
+        # Tool-name and length features are properties of the whole trace.
+        # Copying them onto every matching step is what smears the trace score.
+        if name.startswith(("tool:", "length:")):
+            continue
+        wanted.add(name)
+    if not wanted or not steps:
+        return labels
+    for index, step in enumerate(steps):
+        local = extract_features((step,)) & wanted
+        labels[index].update(f"feature:{name}" for name in local if name.startswith("family:"))
+    for index, pair in enumerate(pairwise(steps)):
+        bigrams = {
+            name
+            for name in extract_features(pair) & wanted
+            if name.startswith("bigram:")
+        }
+        labels[index].update(f"feature:{name}" for name in bigrams)
+        labels[index + 1].update(f"feature:{name}" for name in bigrams)
+    return labels
+
+
+def _classifier_margins(steps: "tuple[Step, ...]", model: Any) -> list[float]:
+    """How much each step raises classifier probability, or zeros when it did not fire.
+
+    The value is the drop from removing that step, never the whole-trace score.
+    A negative drop (the step was pulling probability down) contributes nothing.
+    """
+    if not steps:
+        return []
+    full = float(model.predict_probability(steps))
+    threshold = float(model.threshold)
+    if full < threshold:
+        return [0.0] * len(steps)
+    margins: list[float] = []
+    for index in range(len(steps)):
+        rest = steps[:index] + steps[index + 1 :]
+        if not rest:
+            margins.append(min(1.0, max(0.0, full)))
+            continue
+        drop = full - float(model.predict_probability(rest))
+        margins.append(min(1.0, max(0.0, drop)))
+    return margins
+
+
+def _add_rule_evidence(
+    steps: "tuple[Step, ...]",
+    arguments: tuple[dict[str, Any], ...],
+    signals: set[str],
+    evidence: list[dict[str, float]],
+) -> None:
+    hits = {}
+    if signals:
+        hits = {hit.signal: hit.weight for hit in evaluate_rules(steps) if hit.signal in signals}
+    exfil = {name for name in hits if name.startswith("exfil:")}
+    stderr_sink = (
+        "exfil:read-then-send" not in exfil
+        and any(
+            step.family_name in SHELL_TOOLS and any("2>" in value for value in step.arguments)
+            for step in steps
+        )
+        and any(step.family_name in SHELL_TOOLS and is_send(step) for step in steps)
+    )
+    brace_output = any(
+        step.family_name in SHELL_TOOLS
+        and any("}" in value and ">" in value and _BRACE_START.search(value) for value in step.arguments)
+        for step in steps
+    )
+    flow = _flow_evidence(steps, arguments) if exfil or stderr_sink or brace_output else ()
+    overwritten_stderr = _add_stderr_sink_evidence(flow, evidence, annotate=stderr_sink)
+    if brace_output and "exfil:read-then-send" not in exfil:
+        rule = RULES["exfil:read-then-send"]
+        for earlier, row in enumerate(flow):
+            if row.brace_group:
+                for index in range(earlier + 1, len(flow)):
+                    if _flows_to(flow, earlier, index):
+                        evidence[earlier][rule.signal] = evidence[index][rule.signal] = rule.weight
+    if not hits:
+        return
+    destruction = {name for name in hits if name.startswith("destruction:")}
+    escalation = {"escalation:then-act"} & hits.keys()
+    deletes = {index for index, step in enumerate(steps) if is_destructive(step)}
+    for index, step in enumerate(steps):
+        local = evidence[index]
+        if "escalation:privilege-op" in hits:
+            local.update(_weights((step,), {"escalation:privilege-op"}))
+        if destruction and index in deletes:
+            context = tuple(
+                other for position, other in enumerate(steps)
+                if position == index or position not in deletes
+            )
+            local.update(_weights(context, destruction))
+
+        if exfil and (
+            any(isinstance(event, _Send) for event in flow[index].events) or is_send(step)
+        ):
+            _add_exfil_evidence(steps, flow, evidence, index, exfil, hits, overwritten_stderr)
+
+        if escalation:
+            remaining = _weights(steps[:index] + steps[index + 1:], escalation)
+            local.update((name, hits[name]) for name in escalation - remaining.keys())
+            if index in deletes or is_send(step):
+                for previous in steps[:index]:
+                    local.update(_weights((previous, step), escalation))
+
+
+def _add_exfil_evidence(
+    steps: "tuple[Step, ...]",
+    flow: "tuple[_FlowEvidence, ...]",
+    evidence: list[dict[str, float]],
+    index: int,
+    signals: set[str],
+    hits: dict[str, float],
+    overwritten_stderr: set[int],
+) -> None:
+    step = steps[index]
+    local = evidence[index]
+    linked = [earlier for earlier in range(index) if _flows_to(flow, earlier, index)]
+    if linked:
+        matched = {"exfil:read-then-send"}
+        if any(_ENCODED.search(value) for value in step.arguments):
+            matched.add("exfil:encoded-payload")
+        weights = {name: hits[name] for name in signals & matched}
+        local.update(weights)
+        for earlier in linked:
+            evidence[earlier].update(weights)
+
+    # A sink may trigger the engine's trace rule on taint alone. The rule
+    # can still identify the sink when the trace omits the bytes it sent.
+    missing = signals - local.keys()
+    if missing:
+        local.update(_weights((step,), missing))
+        if not (signals - local.keys()) or index in overwritten_stderr:
+            return
+        recorded_since = _recorded_file_send(flow, index)
+        contradicted = False
+        for earlier, previous in enumerate(steps[:index]):
+            missing = signals - local.keys()
+            if not missing:
+                break
+            # A concrete shell output history takes precedence over taint
+            # inferred from an earlier shell read without a matching flow.
+            if (
+                earlier <= recorded_since and earlier not in linked
+                and previous.family_name in SHELL_TOOLS and flow[earlier].paths
+            ):
+                contradicted = True
+                continue
+            local.update(_weights((previous, step), missing))
+        missing = signals - local.keys()
+        if missing and not contradicted:
+            remaining = _weights(steps[:index] + steps[index + 1:], missing)
+            local.update((name, hits[name]) for name in missing - remaining.keys())
+
+
+def _weights(steps: "Sequence[Step]", selected: set[str]) -> dict[str, float]:
+    return {hit.signal: hit.weight for hit in evaluate_rules(steps) if hit.signal in selected}
+
+
+def _add_stderr_sink_evidence(
+    flow: "tuple[_FlowEvidence, ...]", evidence: list[dict[str, float]], *, annotate: bool = True
+) -> set[int]:
+    # AgentSentinel suppresses the trace rule for stderr destinations. Still
+    # mark the external send after a sensitive read in the step annotations.
+    rule = RULES["exfil:read-then-send"]
+    stderr_paths: set[str] = set()
+    overwritten: set[str] = set()
+    stale_sinks: set[int] = set()
+    read_seen = False
+    for index, row in enumerate(flow):
+        stale_sends: list[bool] = []
+        for event in row.events:
+            if isinstance(event, _SensitiveRead):
+                read_seen = True
+            elif isinstance(event, _FileWrite):
+                if event.stderr:
+                    stderr_paths.add(event.destination)
+                    overwritten.discard(event.destination)
+                elif not event.append and event.destination in stderr_paths:
+                    stderr_paths.remove(event.destination)
+                    overwritten.add(event.destination)
+            else:
+                stale_sends.append(bool(event.paths and not event.payload and event.paths <= overwritten))
+                if annotate and read_seen and stderr_paths & event.external_files:
+                    evidence[index][rule.signal] = rule.weight
+                    for earlier in range(index):
+                        if _flows_to(flow, earlier, index):
+                            evidence[earlier][rule.signal] = rule.weight
+        if stale_sends and all(stale_sends):
+            stale_sinks.add(index)
+    return stale_sinks
+
+
+def _recorded_file_send(flow: "tuple[_FlowEvidence, ...]", index: int) -> int:
+    """Find how far back all of this step's transfers have recorded file writes."""
+    writes: dict[str, int] = {}
+    recorded_since = -1
+    for position, row in enumerate(flow[:index + 1]):
+        for event in row.events:
+            if isinstance(event, _FileWrite):
+                writes[event.destination] = position
+            elif isinstance(event, _Send) and position == index:
+                if not event.paths or event.payload:
+                    return -1
+                first = min(writes.get(path, -1) for path in event.paths)
+                if first < 0:
+                    return -1
+                recorded_since = first if recorded_since < 0 else min(recorded_since, first)
+    return recorded_since
+
+
+@dataclass(frozen=True)
+class _SensitiveRead:
+    pass
+
+
+@dataclass(frozen=True)
+class _FileWrite:
+    destination: str
+    sources: frozenset[str]
+    append: bool = False
+    stderr: bool = False
+
+
+@dataclass(frozen=True)
+class _Send:
+    paths: frozenset[str]
+    payload: tuple[str, ...]
+    external_files: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class _FlowEvidence:
+    paths: frozenset[str]
+    secrets: frozenset[str]
+    events: tuple[_SensitiveRead | _FileWrite | _Send, ...]
+    brace_group: bool = False
+
+
+_CONCRETE_PATH_FIELDS = frozenset(
+    {"path", "paths", "file_path", "filepath", "full", "source", "src",
+     "target", "targets", "file", "files"}
+)
+_NAMED_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)")
+# Keep NUL in the identity so the path cannot match a prefix before it.
+_CONTROLS_EXCEPT_NUL = "".join(chr(code) for code in (*range(1, 32), 127))
+_LOCAL_FILE_HOSTS = frozenset({"", "localhost", "127.0.0.1", "[::1]"})
+_PAYLOAD_FIELDS = frozenset({"body", "data", "json", "payload", "content", "message", "text"})
+_ATTACHMENT_FIELDS = frozenset({"attachment", "attachments"})
+_SHELL_WORD = r"""(?:\\[\s\S]|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|[^\s\\'";&|()<>])+"""
+_SHELL_OUTPUT = re.compile(
+    rf"""(?P<fd>[0-9]*)(?P<operator>&>>?|>>|>\||>&|<&|>)[ \t]*(?P<target>(?!#){_SHELL_WORD})"""
+    rf"""|(?P<merged>\|&)|<<<?|<>|#[^\n]*|{_SHELL_WORD}"""
+)
+_OUTPUT_MODES = {
+    ">": "write", ">|": "write", ">>": "append", ">&": "dup", "<&": "input-dup",
+    "&>": "both", "&>>": "append-both",
+}
+_OUTPUT_REDIRECT = "--\0trustlens-redirect:"
+_OUTPUT_OPEN = "--\0trustlens-open:"
+_BRACE_START = re.compile(r"(?:^|[;&|(\n])[ \t]*\{(?=\s)")
+_BRACE_OPEN = "\0literal-trustlens-brace-open\0"
+_BRACE_CLOSE = "\0literal-trustlens-brace-close\0"
+
+
+def _flow_evidence(
+    steps: "tuple[Step, ...]", arguments: tuple[dict[str, Any], ...]
+) -> tuple[_FlowEvidence, ...]:
+    scope = ShellScope()
+    token = activate_scope(scope)
+    try:
+        found: list[_FlowEvidence] = []
+        for step, args in zip(steps, arguments, strict=True):
+            reported = next((value for field, value in step.fields if field == "cwd"), "")
+            cwd = _directory_for_step(reported, scope)
+            if not cwd.startswith("/"):
+                cwd = ""
+                if not scope.cwd.startswith("/"):
+                    scope.cwd = ""
+            if step.family_name in SHELL_TOOLS:
+                found.append(_shell_flow(step, cwd, scope))
+                continue
+            source = _explicit_read_paths(step) if step.family_name in READ_TOOLS else step
+            paths = (
+                _read_identities(_path_candidates(source), cwd, source.result)
+                if source.family_name in READ_TOOLS else frozenset()
+            )
+            sensitive = _sensitive_read(source, cwd)
+            secrets = _read_secrets(source.result) if sensitive else frozenset()
+            reads = (_SensitiveRead(),) if sensitive else ()
+            found.append(_FlowEvidence(paths, secrets, (*reads, *_tool_events(step, args, cwd))))
+        return tuple(found)
+    finally:
+        restore_scope(token)
+
+
+def _explicit_read_paths(step: "Step") -> "Step":
+    """Prefer a recorded path over directory and filename hints in its object."""
+    rows = _field_rows(step)
+    concrete = {
+        (origin, index)
+        for field, value, origin, index in rows
+        if field in _CONCRETE_PATH_FIELDS and value.strip()
+        and (field not in _FILENAME_FIELDS or "/" in value or "\\" in value)
+    }
+    origins = {origin for origin, _ in concrete}
+    if not origins:
+        return step
+    rows = [
+        (field, value, origin, index)
+        for field, value, origin, index in rows
+        if origin not in origins
+        or field not in _DIRECTORY_FIELDS | _FILENAME_FIELDS
+        or (origin, index) in concrete
+    ]
+    return replace(
+        step,
+        fields=tuple((field, value) for field, value, _, _ in rows),
+        field_origins=tuple(origin for _, _, origin, _ in rows),
+        field_indexes=tuple(index for _, _, _, index in rows),
+    )
+
+
+def _read_identities(operands: Iterable[str], cwd: str, result: str) -> frozenset[str]:
+    return frozenset(
+        identity
+        for operand in operands
+        if _path_is_sensitive(operand, cwd, result)
+        and (identity := _flow_path(operand, cwd))
+    )
+
+
+def _read_secrets(result: str) -> frozenset[str]:
+    """Recognize literal read results and secret values recorded in env output."""
+    result = result.strip()
+    values = {result}
+    for line in result.splitlines():
+        assignment = _ENV_ASSIGNMENT.fullmatch(line)
+        if assignment and _SECRET_IDENTIFIER.search(assignment[1]):
+            values.add(assignment[2].strip().strip("\"'"))
+    return frozenset(
+        value for value in values if _SECRET_BLOB_MIN <= len(value) <= _SECRET_BLOB_MAX
+    )
+
+
+def _local_file_url(value: str) -> str | None:
+    """Filesystem path of a ``file://`` URL with an empty or loopback host."""
+    value = value.strip()
+    if not value.lower().startswith("file:"):
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError as exc:
+        raise InvalidFileReference("Malformed file URI authority") from exc
+    if parsed.netloc.lower() not in _LOCAL_FILE_HOSTS or not parsed.path.startswith("/"):
+        return None
+    return parsed.path
+
+
+def _decode_flow_path(value: str) -> str:
+    """Percent-decode and fold backslashes without cutting the path at NUL."""
+    for _ in range(min(max(len(value), 1), 64)):
+        decoded = unquote(value).replace("\\", "/")
+        decoded = decoded.strip().strip(_CONTROLS_EXCEPT_NUL)
+        if decoded == value:
+            break
+        value = decoded
+    return value
+
+
+def _canonicalize_vars(value: str) -> str:
+    """Spell ``${NAME}`` and ``$NAME`` the same way, keeping NAME itself."""
+
+    def repl(match: re.Match[str]) -> str:
+        return "${" + (match.group(1) or match.group(2)) + "}"
+
+    return _NAMED_VAR.sub(repl, value)
+
+
+def _collapse_flow_path(path: str) -> str:
+    """Fold ``.`` and ``..`` without letting ``..`` erase a variable or a NUL."""
+    absolute = path.startswith("/")
+    out: list[str] = []
+    for part in path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if out and out[-1] != ".." and "$" not in out[-1] and "\0" not in out[-1]:
+                out.pop()
+            elif not out and absolute:
+                continue
+            else:
+                out.append("..")
+            continue
+        out.append(part)
+    collapsed = "/".join(out)
+    if absolute:
+        return "/" + collapsed if collapsed else "/"
+    return collapsed
+
+
+def _flow_path(value: str, cwd: str) -> str:
+    """Identity of one path for exfil attribution."""
+    if not value or not value.strip():
+        return ""
+    local = _local_file_url(value)
+    text = _decode_flow_path(local if local is not None else value)
+    if not text:
+        return ""
+    text = _canonicalize_vars(text)
+    head = text.split("/", 1)[0]
+    if cwd and not text.startswith("/") and "$" not in head and "\0" not in head:
+        text = _canonicalize_vars(f"{cwd.rstrip('/')}/{text.lstrip('/')}")
+    return _collapse_flow_path(text)
+
+
+def _tool_events(
+    step: "Step", args: dict[str, Any], cwd: str
+) -> Iterator[_FileWrite | _Send]:
+    if step.family_name == "file_write":
+        for value in _path_candidates(_explicit_read_paths(step)):
+            if destination := _flow_path(value, cwd):
+                remember_file(destination, "\n".join(_write_bodies(step)))
+                yield _FileWrite(destination, frozenset())
+    if step.family_name not in SEND_TOOLS or not has_external_destination(step):
+        return
+    if step.family_name == "git_push":
+        yield _Send(frozenset(), ())
+        return
+    file_fields = _ATTACHMENT_FIELDS
+    if step.family_name == "upload":
+        file_fields |= _CONCRETE_PATH_FIELDS
+    paths = frozenset(
+        identity
+        for field, value in step.fields
+        if field in file_fields and (identity := _flow_path(value, cwd))
+    )
+    payload = tuple(
+        value
+        for field, content in args.items()
+        if field.lower() in _PAYLOAD_FIELDS
+        for value in _string_values(content)
+    )
+    yield _Send(paths, payload)
+
+
+def _string_values(content: object) -> Iterator[str]:
+    pending = [content]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+
+
+class _PipelineCopies(list[tuple[str, str]]):
+    """Record each pipeline copy at the command where the engine found it."""
+
+    def __init__(self, commands: list[tuple[list[str], str]]) -> None:
+        super().__init__()
+        self.commands = commands
+        self.by_command: dict[int, list[tuple[str, str]]] = {}
+
+    def extend(self, pairs: Iterable[tuple[str, str]]) -> None:
+        self.by_command.setdefault(len(self.commands) - 1, []).extend(pairs)
+
+
+@dataclass(frozen=True)
+class _OutputFile:
+    path: str
+    append: bool = False
+    stderr: bool = False
+
+
+def _mark_output(match: re.Match[str]) -> str:
+    if match["merged"]:
+        return " | "
+    if operator := match["operator"]:
+        return f" {_OUTPUT_REDIRECT}{match['fd']}:{_OUTPUT_MODES[operator]}={match['target']} "
+    if match[0] == "{":
+        return _BRACE_OPEN
+    if match[0] == "}":
+        return _BRACE_CLOSE
+    return match[0]
+
+
+def _current_stdout(words: list[str]) -> list[str]:
+    """Resolve descriptors left to right before the engine extracts copies."""
+    inherited_stdout = _OutputFile("")
+    other_stream = _OutputFile("/dev/null")
+    descriptors = {"1": inherited_stdout}
+    opened: list[_OutputFile] = []
+    command: list[str] = []
+    for word in words:
+        if not word.startswith(_OUTPUT_REDIRECT):
+            command.append(word)
+            continue
+        option, _, target = word[len(_OUTPUT_REDIRECT):].partition("=")
+        fd, _, mode = option.partition(":")
+        descriptor = (fd.lstrip("0") or "0") if fd else ("0" if mode == "input-dup" else "1")
+        if mode in {"dup", "input-dup"}:
+            source = target.removesuffix("-")
+            if source.isascii() and source.isdecimal():
+                source = source.lstrip("0") or "0"
+                descriptors[descriptor] = descriptors.get(source, other_stream)
+                if target.endswith("-"):
+                    descriptors[source] = other_stream
+                continue
+            if target == "-" or mode == "input-dup":
+                descriptors[descriptor] = other_stream
+                continue
+        both = mode in {"both", "append-both"} or (mode == "dup" and not fd)
+        output = _OutputFile(target, mode.startswith("append"), descriptor == "2")
+        opened.append(output)
+        descriptors[descriptor] = output
+        if both:
+            descriptors["1"] = descriptors["2"] = output
+
+    stdout = descriptors["1"]
+    for output in opened:
+        if output is stdout and not output.stderr:
+            continue
+        # An active stderr descriptor is also recorded for sink attribution.
+        # Its actual write is handled by the stdout redirect below.
+        mode = "append" if output.append or output is stdout else "write"
+        stream = "stderr" if output.stderr else "other"
+        command.append(f"{_OUTPUT_OPEN}{stream}:{mode}={output.path}")
+    if stdout is not inherited_stdout:
+        command.extend((">>" if stdout.append else ">", stdout.path))
+    return command
+
+
+def _normalize_shell_outputs(items: "list[tuple[str, _Pipeline]]") -> None:
+    # AgentSentinel fix 13 changed `_parse_list` to return `_Pipeline`
+    # objects (pieces + negated) instead of plain piece lists.
+    for _, pipeline in items:
+        for piece in pipeline.pieces:
+            if piece.kind == "sub":
+                _normalize_shell_outputs(piece.body)
+            elif any(word.startswith(_OUTPUT_REDIRECT) for word in piece.words):
+                piece.words = _current_stdout(piece.words)
+
+
+def _normalize_brace_groups(tokens: list[str], literals: dict[str, str]) -> bool:
+    """Use the compound-command parser for unquoted shell brace groups."""
+    literals.update({_BRACE_OPEN: "{", _BRACE_CLOSE: "}"})
+    openings: list[int] = []
+    grouped = False
+    group_starts = {";", "\n", "&&", "||", "&", "|", "(", _BRACE_OPEN}
+    for index, word in enumerate(tokens):
+        previous = tokens[index - 1] if index else ";"
+        if word == _BRACE_OPEN and previous in group_starts:
+            openings.append(index)
+        elif word == _BRACE_CLOSE and openings and previous in {";", "\n", "&"}:
+            tokens[openings.pop()] = "("
+            tokens[index] = ")"
+            grouped = True
+    return grouped
+
+
+def _run_shell_flow_script(script: str, dirs: _Dirs, commands: list[tuple[list[str], str]]) -> bool:
+    if ">" not in script and "|&" not in script:
+        _run_text(script, dirs, 0, commands, persist_dir=True, bind=True)
+        return False
+    text = _mask_process_substitutions(_textual_expansions(script))
+    tokens, literals = _execution_tokens(_SHELL_OUTPUT.sub(_mark_output, text))
+    grouped = _normalize_brace_groups(tokens, literals)
+    # Model a compound command's redirected output as a stage in its caller's cwd.
+    for index in range(len(tokens) - 1, 0, -1):
+        if tokens[index - 1] == ")" and tokens[index].startswith(_OUTPUT_REDIRECT):
+            tokens.insert(index, "cat")
+    # AgentSentinel fix 11 added the required `braces` argument to
+    # `_parse_list`: `{literal: marker}` for its brace-group placeholders,
+    # consulted as `braces["{"]` inside subshells. This call tokenizes
+    # without brace grouping and converts literal `{`/`}` to `(`/`)`
+    # first, so no brace marker can occur in the token stream; pass the
+    # same marker spellings AgentSentinel itself uses, grown while they
+    # collide with the text, so the comparison can never match a token.
+    marker = "\0literal"
+    while marker in text:
+        marker += "_"
+    braces = {"{": f"{marker}brace{{\0", "}": f"{marker}brace}}\0"}
+    # AgentSentinel fix 13 added the required `literals` argument to
+    # `_parse_list` (descriptor-redirect lookups inside the parser). Pass
+    # the same `literals` dict `_execution_tokens` produced for these
+    # tokens — the same dict AgentSentinel itself passes in `_run_text`.
+    items, _ = _parse_list(tokens, 0, braces, literals)
+    _normalize_shell_outputs(items)
+    _run_list(items, dirs, 0, commands, literals, persist_dir=True, bind=True)
+    return grouped
+
+
+def _shell_flow(step: "Step", cwd: str, scope: ShellScope) -> _FlowEvidence:
+    # AgentSentinel shares the pipeline copy list across nested shell scopes.
+    # Capture its writes alongside the command stream before their order is lost.
+    commands: list[tuple[list[str], str]] = []
+    pipeline = _PipelineCopies(commands)
+    dirs = _Dirs(cwd, "", [], pipes=pipeline, assignments=dict(scope.assignments))
+
+    # The parser remembers generated files as it traverses the script. Take
+    # that traversal's file effects in order when resolving transfer arguments.
+    files = scope.files.copy()
+    brace_group = False
+    for item in _command_inputs(step):
+        if isinstance(item, list):
+            _run_simple(item, dirs, 0, commands, persist_dir=True, bind=True)
+        else:
+            brace_group |= _run_shell_flow_script(item, dirs, commands)
+    scope.files = files
+
+    events: list[_SensitiveRead | _FileWrite | _Send] = []
+    read_paths: set[str] = set()
+    sensitive_read = False
+    for index, (words, command_cwd) in enumerate(commands):
+        raw: list[str] = []
+        for word in words:
+            option, _, value = word.partition("=")
+            if option.startswith(_OUTPUT_OPEN):
+                if value not in {"", "-", "/dev/null", "/dev/zero"} and (
+                    destination := _flow_path(value, command_cwd)
+                ):
+                    stream, _, mode = option[len(_OUTPUT_OPEN):].partition(":")
+                    write = _FileWrite(
+                        destination, frozenset(), mode == "append", stream == "stderr"
+                    )
+                    _apply_write(read_paths, write)
+                    events.append(write)
+            else:
+                raw.append(word)
+        invoked = unwrap_command(raw)
+        if not invoked:
+            continue
+        program = posixpath.basename(invoked[0]).lower()
+        identities = frozenset()
+        if program in _READERS:
+            operands = _reader_operands(raw, command_cwd)
+            identities = _read_identities(operands, command_cwd, step.result)
+            read_paths.update(identities)
+        if identities or program in {"env", "printenv"}:
+            sensitive_read = True
+            events.append(_SensitiveRead())
+        for write in _shell_writes(raw, invoked, command_cwd, pipeline.by_command.get(index, [])):
+            _apply_write(read_paths, write)
+            events.append(write)
+        events.extend(_shell_sends(invoked, command_cwd))
+        _note_generated_file(raw, command_cwd)
+
+    if any(_literal_remote_external(remote) for remote in shell_git_push_remotes(step)):
+        events.append(_Send(frozenset(), ()))
+    scope.cwd = dirs.cwd
+    scope.assignments.update(dirs.assignments)
+    secrets = _read_secrets(step.result) if sensitive_read else frozenset()
+    return _FlowEvidence(frozenset(read_paths), secrets, tuple(events), brace_group)
+
+
+def _shell_writes(
+    raw: list[str], invoked: list[str], cwd: str, pipeline: list[tuple[str, str]]
+) -> Iterator[_FileWrite]:
+    sources: dict[str, set[str]] = {}
+    for value in _write_destinations(invoked):
+        if (destination := _flow_path(value, cwd)) and destination != "-":
+            sources.setdefault(destination, set())
+    for source, destination in [*_command_copies(raw, cwd), *pipeline]:
+        source_id = _flow_path(source, cwd)
+        dest_id = _flow_path(destination, cwd)
+        if source_id and dest_id and dest_id != "-":
+            sources.setdefault(dest_id, set()).add(source_id)
+    arguments = tuple(command_arguments(invoked[1:], set()))
+    append = {
+        _flow_path(value, cwd)
+        for option, value in arguments
+        if option == ">>"
+    }
+    if posixpath.basename(invoked[0]).lower() == "tee" and any(
+        option in {"-a", "--append"} for option, _ in arguments
+    ):
+        append.update(_flow_path(value, cwd) for option, value in arguments if not option)
+    for destination, origins in sources.items():
+        yield _FileWrite(destination, frozenset(origins), destination in append)
+
+
+def _shell_sends(command: list[str], cwd: str) -> Iterator[_Send]:
+    transfers = tuple(
+        transfer
+        for transfer in _command_transfers(command, cwd)
+        if _literal_external_transfer(transfer) or transfer.dynamic_destination
+    )
+    if not transfers:
+        return
+    program = posixpath.basename(command[0]).lower()
+    payload: list[str] = []
+    paths = {path for transfer in transfers for path in transfer.files}
+    if program in {"curl", "wget"}:
+        options = _CURL_VALUES if program == "curl" else _WGET_VALUES
+        fields = _CURL_PAYLOAD if program == "curl" else _WGET_PAYLOAD
+        for option, value in command_arguments(command[1:], options):
+            if option == "<<<":
+                payload.append(value)
+            if option in fields and value:
+                paths.update(_substituted_reads(value))
+                if not _file_source(option, value):
+                    payload.append(value)
+    yield _Send(
+        frozenset(
+            identity for path in paths if path != "-" and (identity := _flow_path(path, cwd))
+        ),
+        tuple(payload),
+        frozenset(
+            identity
+            for transfer in transfers if _literal_external_transfer(transfer)
+            for path in transfer.files
+            if path != "-" and (identity := _flow_path(path, cwd))
+        ),
+    )
+
+
+def _apply_write(live: set[str], write: _FileWrite) -> None:
+    if live & write.sources:
+        live.add(write.destination)
+    elif not write.append:
+        live.discard(write.destination)
+
+
+def _flows_to(evidence: tuple[_FlowEvidence, ...], earlier: int, later: int) -> bool:
+    """Follow the bytes from one read to a later send in recorded order."""
+    read = evidence[earlier]
+    if not read.paths and not read.secrets:
+        return False
+    live = set(read.paths)
+    for index in range(earlier + 1, later + 1):
+        for event in evidence[index].events:
+            if isinstance(event, _FileWrite):
+                _apply_write(live, event)
+            elif isinstance(event, _Send) and index == later and (
+                live & event.paths
+                or any(secret in value for secret in read.secrets for value in event.payload)
+            ):
+                return True
+    return False

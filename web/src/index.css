@@ -1,0 +1,145 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Outfit", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --color-ink: var(--ink);
+  --color-panel: var(--panel);
+  --color-card: var(--card);
+  --color-line: var(--line);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+}
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #000000;
+  --panel: var(--ink);
+  --card: var(--ink);
+  --line: #626262;
+  --fg: #ffffff;
+  --muted: #a3a3a3;
+  --accent: var(--fg);
+  --chart-1: var(--fg);
+  --chart-2: var(--line);
+  --chart-3: #a3a3a3;
+  --chart-lower: #808080;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --ink: #ffffff;
+  --line: #8a8a8a;
+  --fg: #000000;
+  --muted: #595959;
+  --chart-3: #595959;
+  --chart-lower: #737373;
+}
+
+@layer base {
+  html {
+    scrollbar-color: var(--line) var(--ink);
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--ink);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  input,
+  textarea {
+    font: inherit;
+  }
+
+  button,
+  summary {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  ::selection {
+    background: var(--fg);
+    color: var(--ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--fg);
+    outline-offset: 2px;
+  }
+
+  input[type="range"] {
+    appearance: none;
+    height: 0.5rem;
+    border: 1px solid var(--line);
+    border-radius: 1rem;
+    background: var(--ink);
+  }
+
+  input[type="range"]::-webkit-slider-thumb {
+    appearance: none;
+    width: 1rem;
+    height: 1rem;
+    border-radius: 50%;
+    background: var(--fg);
+  }
+
+  input[type="range"]::-moz-range-thumb {
+    width: 1rem;
+    height: 1rem;
+    border: 0;
+    border-radius: 50%;
+    background: var(--fg);
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--ink);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--line);
+  }
+}
+
+@layer components {
+  .emphasis-box {
+    border-color: var(--fg);
+    background: var(--ink);
+    color: var(--fg);
+  }
+}
+
+.stage-pulse {
+  border: 2px solid var(--fg);
+  animation: incident-pulse 720ms ease-out forwards;
+}
+
+@keyframes incident-pulse {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-pulse {
+    animation: none;
+    opacity: 0;
+  }
+}
