@@ -13,8 +13,9 @@ const EDGE_WHITESPACE = new RegExp(`^${WHITESPACE}+|${WHITESPACE}+$`, 'g')
 const ALL_WHITESPACE = new RegExp(WHITESPACE, 'g')
 const WHITESPACE_CHARACTER = new RegExp(WHITESPACE)
 const FIELD_GAP = `${WHITESPACE}*`
-// '(' marks a comment between digits, right after an offset sign, or inside a fraction.
-const MARKED_GAP = new RegExp(String.raw`(?<=\d|[+-]|[.,])${WHITESPACE}+(?=\d)`, 'gu')
+// '(' marks a comment between digits, right after an offset sign, inside a fraction,
+// or immediately before a fraction comma.
+const MARKED_GAP = new RegExp(String.raw`(?<=\d|[+-]|[.,])${WHITESPACE}+(?=\d|,)`, 'gu')
 const DIGIT_GAP = String.raw`\(*`
 // A comment mark or real whitespace between a sign or decimal point and the next digit.
 const COMMENT_MARK = String.raw`(?:${WHITESPACE}|\()*`
@@ -40,7 +41,7 @@ const NAMED_UTC_SUFFIX = new RegExp(
 const PREFIXED_OFFSET = String.raw`([+-])${COMMENT_MARK}(${DIGIT_RUN})` +
   String.raw`(?:${FIELD_GAP}:${FIELD_GAP}(${DIGIT_RUN})` +
   String.raw`(?:${FIELD_GAP}:${FIELD_GAP}(${SHORT_OFFSET_FIELD})(?!${DIGIT_GAP}\d))?)?` +
-  String.raw`(?:[.,]${COMMENT_MARK}${DIGIT_RUN})?`
+  String.raw`(?:${DIGIT_GAP}[.,]${COMMENT_MARK}${DIGIT_RUN})?`
 const UTC_OFFSET_PREFIX = new RegExp(
   String.raw`(?<![A-Za-z])${PREFIXED_UTC_ZONE}${WHITESPACE}*${PREFIXED_OFFSET}`, 'gu',
 )
@@ -60,7 +61,7 @@ const SHORT_COLON_OFFSET = `${SHORT_OFFSET_FIELD}${FIELD_GAP}:${FIELD_GAP}${SHOR
 const SHORT_OFFSET = `${OFFSET_DIGIT_PAIR}(?:${DIGIT_GAP}${OFFSET_DIGIT_PAIR})?|${SHORT_COLON_OFFSET}`
 const OFFSET_WITH_SECONDS = `${OFFSET_DIGIT_PAIR}(?:${DIGIT_GAP}${OFFSET_DIGIT_PAIR}){2}|${SHORT_COLON_OFFSET}${FIELD_GAP}:${FIELD_GAP}${SHORT_OFFSET_FIELD}`
 const UNPREFIXED_OFFSET_SUFFIX = new RegExp(
-  String.raw`^([+-])${COMMENT_MARK}((?:(${OFFSET_WITH_SECONDS})|${SHORT_OFFSET})(?:[.,]\(*${DIGIT_RUN})?)` +
+  String.raw`^([+-])${COMMENT_MARK}((?:(${OFFSET_WITH_SECONDS})|${SHORT_OFFSET})(?:${DIGIT_GAP}[.,]\(*${DIGIT_RUN})?)` +
   String.raw`(?:${WHITESPACE}*(${UTC_ZONE_LIST}))?$`, 'u',
 )
 const PADDED_OFFSET = String.raw`([+-]\d+):${WHITESPACE}*(\d+)(?::${WHITESPACE}*(\d{1,2}))?([.,]\d+)?`
@@ -69,8 +70,10 @@ const CLOCK_SEPARATOR = String.raw`${WHITESPACE}+|\D|(?<!-W\d{2}-[1-7])\d`
 const CLOCK_PREFIX = new RegExp(String.raw`^(${DAY})(${CLOCK_SEPARATOR})${CLOCK}([.,]\d+)?`, 'u')
 const COMMENTED_DIGIT_PAIR = String.raw`\d${FIELD_GAP}\d`
 const COMMENTED_YEAR = String.raw`\d(?:${FIELD_GAP}\d){3}`
-// Dashed and week years take the same internal comment gap as a compact year. Expanded ±YYYYYY stays contiguous.
-const DAY_WITH_WHITESPACE = String.raw`(?:${COMMENTED_YEAR}|[+-]\d{6})(?:${FIELD_GAP}-${FIELD_GAP}\d{2}${FIELD_GAP}-${FIELD_GAP}\d{2}|` +
+// Six digits with the same between-digit gap as a four-digit year. The sign keeps it off the four-digit form.
+const COMMENTED_EXPANDED_YEAR = String.raw`[+-]\d(?:${FIELD_GAP}\d){5}`
+// Dashed month and day take one comment gap, same as a week field.
+const DAY_WITH_WHITESPACE = String.raw`(?:${COMMENTED_YEAR}|${COMMENTED_EXPANDED_YEAR})(?:${FIELD_GAP}-${FIELD_GAP}${COMMENTED_DIGIT_PAIR}${FIELD_GAP}-${FIELD_GAP}${COMMENTED_DIGIT_PAIR}|` +
   String.raw`${FIELD_GAP}-${FIELD_GAP}W${FIELD_GAP}${COMMENTED_DIGIT_PAIR}(?:${FIELD_GAP}-${FIELD_GAP}[1-7])?|` +
   String.raw`${FIELD_GAP}W${FIELD_GAP}${COMMENTED_DIGIT_PAIR}(?:${FIELD_GAP}[1-7])?)|` +
   String.raw`${COMMENTED_YEAR}${FIELD_GAP}${COMMENTED_DIGIT_PAIR}${FIELD_GAP}${COMMENTED_DIGIT_PAIR}`
@@ -89,7 +92,7 @@ const MONTH_NAME = String.raw`\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|D
 const MONTH_NAME_CLOCK_PREFIX = new RegExp(
   String.raw`^((?=[^:]*${MONTH_NAME})[^:]+?)(${WHITESPACE}+)\d{1,2}:\d{2}(?::\d{2})?([.,]\d+)?`, 'iu',
 )
-const COMMENTED_CLOCK_FRACTION = new RegExp(String.raw`^[.,]${COMMENT_MARK}${DIGIT_RUN}`, 'u')
+const COMMENTED_CLOCK_FRACTION = new RegExp(String.raw`^${DIGIT_GAP}[.,]${COMMENT_MARK}${DIGIT_RUN}`, 'u')
 const DATE_ONLY = new RegExp(String.raw`^(?:${DAY})$`, 'u')
 const COMMENTED_DATE_ONLY = new RegExp(`^${DAY_WITH_WHITESPACE}$`, 'u')
 const STORED_TIMESTAMP = new RegExp(
@@ -190,6 +193,12 @@ function monthNameToIso(day: string): string | null {
   return `${match[3]}-${month}-${String(dayOfMonth).padStart(2, '0')}`
 }
 
+// Month-name Date.parse drops a comma fraction. A comment glued to that comma is not an
+// offset comment: counting it would keep the fraction and leave the comment-free spelling.
+function commentImmediatelyBeforeComma(value: string): boolean {
+  return /\(+,/.test(value)
+}
+
 function normalizeCommentsAndZones(
   date: string, uncommented: string, marked: string, finalOffset: RegExpExecArray | undefined,
 ): string {
@@ -241,8 +250,10 @@ function normalizeCommentsAndZones(
   let recoverCalendar = clockComment
   const [, sign, unprefixedOffset, withSeconds, trailingZones] =
     UNPREFIXED_OFFSET_SUFFIX.exec(marked.slice(clockEnd).replace(EDGE_WHITESPACE, '')) ?? []
+  const unprefixedComment = unprefixedOffset?.includes('(') &&
+    !(monthNameClock && commentImmediatelyBeforeComma(unprefixedOffset))
   const recoverUnprefixed = suffixComment && unprefixedOffset &&
-    (withSeconds || tClock || earlyCalendar || unprefixedOffset.includes('(') || !Number.isFinite(Date.parse(date)))
+    (withSeconds || tClock || earlyCalendar || unprefixedComment || !Number.isFinite(Date.parse(date)))
   if (unprefixedOffset && (trailingZones || recoverUnprefixed)) {
     // Colon-adjacent comments survive as spaces. Drop them with the '(' marks.
     const joinedUnprefixed = withoutDigitGaps(unprefixedOffset).replace(ALL_WHITESPACE, '')
@@ -274,9 +285,12 @@ function normalizeCommentsAndZones(
       const commentInOffset = date.slice(finalOffset.index, offsetEnd) !== offset
       const commentAfterOffset = date.slice(offsetEnd) !== uncommented.slice(offsetEnd)
       // A colon-adjacent comment is not a '(' mark. Month-name clocks still require the mark:
-      // `28 Nov 2026 … GMT+01:30:(x)45` stays the comment-free rejection.
+      // `28 Nov 2026 … GMT+01:30:(x)45` stays the comment-free rejection. A comment glued to a
+      // comma fraction is not that mark either: Date.parse already drops the fraction.
+      const namedComment = offset.includes('(') &&
+        !(monthNameClock && commentImmediatelyBeforeComma(offset))
       const recoverCommentedOffset = supportedOffset && commentInOffset &&
-        (earlyCalendar || offset.includes('(') || !monthNameClock)
+        (earlyCalendar || namedComment || !monthNameClock)
       const rewriteSignedZ = /^[Zz]/.test(offset) && (fraction.length > 4 || hasOffsetSeconds ||
         (hasShortFields && (tClock || (commentInOffset && !Number.isFinite(Date.parse(date))))))
       const rewriteOffset = earlierZones || commentBeforeOffset || recoverCommentedOffset || rewriteSignedZ
@@ -325,7 +339,11 @@ function normalizeCommentsAndZones(
   return `${normalizedClock}${normalizedSuffix}`
 }
 
-const UTC_ZONE_LETTER_SEQUENCES = ['gmt', 'utc', 'ut']
+// UTC words first so `utc` wins over `ut`. Native words are only the offset-table abbreviations.
+const ZONE_LETTER_SEQUENCES = [
+  'gmt', 'utc', 'ut',
+  ...Object.keys(NATIVE_ZONE_OFFSETS).map((zone) => zone.toLowerCase()),
+]
 
 function balancedCommentEnd(value: string, index: number): number {
   if (value[index] !== '(') return index
@@ -340,21 +358,22 @@ function balancedCommentEnd(value: string, index: number): number {
   return index
 }
 
-// `GM(x)T` and `UT(x)C` are the zone with the comment deleted. Joining here, before any
-// mask, leaves the early-year native shift on `0001-11-28 15:04:05 GMT+00 GMT` untouched.
-function joinUtcZoneLetterComments(value: string): string {
+// `GM(x)T`, `UT(x)C`, and `E(x)ST` are that zone word with the comment deleted. Only the
+// sequences in ZONE_LETTER_SEQUENCES join, and only at a letter boundary. Joining here,
+// before any mask, leaves the early-year native shift on `0001-11-28 15:04:05 GMT+00 GMT`.
+function joinZoneLetterComments(value: string): string {
   if (!value.includes('(')) return value
   let result = ''
   for (let index = 0; index < value.length;) {
     const previousIsLetter = index > 0 && /[A-Za-z]/.test(value[index - 1])
     const start = value[index]
-    if (previousIsLetter || !start || !/[GgUu]/.test(start)) {
+    if (previousIsLetter || !start || !/[GgUuEeCcMmPp]/.test(start)) {
       result += start ?? ''
       index += 1
       continue
     }
     let joined: { text: string; end: number } | null = null
-    for (const letters of UTC_ZONE_LETTER_SEQUENCES) {
+    for (const letters of ZONE_LETTER_SEQUENCES) {
       if (start.toLowerCase() !== letters[0]) continue
       let cursor = index
       let commentInside = false
@@ -395,7 +414,7 @@ function joinUtcZoneLetterComments(value: string): string {
 }
 
 function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, signedOffsetFraction?: string] | null {
-  date = joinUtcZoneLetterComments(date)
+  date = joinZoneLetterComments(date)
   const uncommented = maskParentheticals(date)
   // Mark only gaps containing a comment and keep indices aligned with the original clock and zone.
   const marked = date === uncommented ? uncommented : uncommented.replace(MARKED_GAP, (gap, index: number) =>
