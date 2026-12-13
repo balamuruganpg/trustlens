@@ -20,14 +20,15 @@ BUSY_TIMEOUT_SECONDS = 5.0
 BUSY_TIMEOUT_MS = int(BUSY_TIMEOUT_SECONDS * 1000)
 CASE_KIND = "case"
 CLAUSE_KIND = "clause"
-_FRACTIONAL_OFFSET = r"[+-]\d{2}(?::?\d{2}){0,2}[.,]\d+"
+_NUMERIC_OFFSET = r"[+-]\d{2}(?::?\d{2}){0,2}(?:[.,]\d+)?"
 _OFFSET_WHITESPACE = r"[\s\ufeff]*"
-_TIMESTAMP_FRACTION = re.compile(
+_OFFSET_SUFFIX = re.compile(rf"{_OFFSET_WHITESPACE}({_NUMERIC_OFFSET})")
+_TIMESTAMP_CLOCK = re.compile(
     r"(\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?))"
     # Only ASCII digits are ambiguous after an extended week weekday.
     r"(?:\s+|[^0-9]|(?<!-W\d{2}-[1-7])[0-9])(\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?)"
-    # A fractional offset also needs a normalized date-clock separator.
-    rf"(?:[.,](\d+)|(?={_OFFSET_WHITESPACE}{_FRACTIONAL_OFFSET}$))"
+    # A numeric offset can follow a whole-second clock or a fractional clock.
+    rf"(?:[.,](\d+)|(?={_OFFSET_WHITESPACE}{_NUMERIC_OFFSET}$))"
 )
 
 
@@ -58,29 +59,37 @@ def _history_timestamp(value: str) -> str:
     """Sort stored timestamps by UTC instant, retaining all fractional digits."""
     text = value.strip()
     fraction = ""
-    if match := _TIMESTAMP_FRACTION.match(text):
+    if match := _TIMESTAMP_CLOCK.match(text):
         day, clock, digits = match.groups()
         fraction = (digits or "").rstrip("0")
         suffix = text[match.end() :]
-        if offset := re.fullmatch(rf"{_OFFSET_WHITESPACE}({_FRACTIONAL_OFFSET})", suffix):
+        if offset := _OFFSET_SUFFIX.fullmatch(suffix):
             suffix = offset[1]
         text = f"{day}T{clock}{suffix}"
     if text.endswith("z"):
         text = text[:-1] + "Z"
     try:
         timestamp = datetime.fromisoformat(text)
-        if timestamp.tzinfo is not None:
-            offset = timestamp.utcoffset()
-            has_fractional_offset = offset is not None and offset.microseconds != 0
-            # Apply the offset to the clock's microseconds and keep any finer digits.
-            if has_fractional_offset and fraction:
-                timestamp = timestamp.replace(microsecond=int(fraction[:6].ljust(6, "0")))
-            timestamp = timestamp.astimezone(UTC).replace(tzinfo=None)
-            if has_fractional_offset:
-                fraction = f"{timestamp.microsecond:06d}{fraction[6:]}".rstrip("0")
     except (ValueError, OverflowError):
         return value
-    return f"{timestamp.isoformat(timespec='seconds')}.{fraction}"
+
+    utc_day = None
+    if offset := timestamp.utcoffset():
+        timestamp = timestamp.replace(tzinfo=None)
+        # Apply the offset to the clock's microseconds and keep any finer digits.
+        if offset.microseconds and fraction:
+            timestamp = timestamp.replace(microsecond=int(fraction[:6].ljust(6, "0")))
+        try:
+            timestamp -= offset
+        except OverflowError:
+            # Offsets are under 24 hours, so only these two UTC dates are outside datetime's range.
+            # ':' sorts after '9' in SQLite, putting year 10000 after the four-digit years.
+            utc_day = "0000-12-31" if offset.days >= 0 else ":10000-01-01"
+            timestamp = timestamp.replace(year=2000) - offset
+        if offset.microseconds:
+            fraction = f"{timestamp.microsecond:06d}{fraction[6:]}".rstrip("0")
+    day = utc_day or timestamp.date().isoformat()
+    return f"{day}T{timestamp.time().isoformat(timespec='seconds')}.{fraction}"
 
 
 class Database:

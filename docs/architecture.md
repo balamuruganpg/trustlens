@@ -123,7 +123,7 @@ All bodies are JSON. Prefix `/api`.
 | `POST /api/scan` | 200 scan: `id`, `text`, `score` in 0..1, `flagged`, `categories`, `signals`, `created_at`, `kind` (`case` or `clause`), `parent_id` | 422 for blank `text`, a non-integer, non-null `parent_id`, or a clause parent. Any absent integer parent returns 404 |
 | `GET /api/scans?limit=50` | `{"items": [scan, ...]}` newest first | — |
 | `GET /api/scans/{id}` | One scan | 404 |
-| `POST /api/traces` | 200 trace, including annotated `steps` | 422 for an invalid trace shape, a malformed file URI authority in a structured path argument, or a non-finite number anywhere in step arguments |
+| `POST /api/traces` | 200 trace, including annotated `steps` | JSON 422 for an invalid trace shape, a malformed file URI authority in a structured path argument (including a nonnumeric or out-of-range port), or a non-finite number anywhere in step arguments. Validation runs before persistence. |
 | `GET /api/traces?limit=50` | Same list pattern as scans, items are traces | — |
 | `GET /api/traces/{id}` | One trace | 404 |
 | `POST /api/compare` | 200 with `n`, means, `mean_diff`, `ci_low`, `ci_high`, `mcnemar_p`, `gate` of `PASS` or `FAIL` | 422 on mismatched lengths, length under 2, or a non-finite value |
@@ -145,6 +145,8 @@ One SQLite file, `server/trustlens.db`, overridable with `TRUSTLENS_DB`. The tab
 
 Compare results are not given a table. Insights are computed from stored trace rows and from **case** scans. Clause rows are the scored sentences of a dissection, so they are left out of the case list and out of the overview counts.
 
+The scan and trace lists normalize `created_at` into a UTC sort key in SQLite before applying `LIMIT`. Numeric offsets may have preceding whitespace, including nonbreaking spaces. The key preserves fractional clock precision and orders offsets that cross into year 0 or 10000. The API returns the original stored timestamp.
+
 The spec does not say whether a relative `TRUSTLENS_DB` or the default path is resolved from the repository root or from the process working directory. The runbook recommends an absolute path. See `docs/integration-checklist.md`.
 
 ## UI
@@ -158,6 +160,8 @@ The shell is the Inspection Theater: left nav, the name **TrustLens**, a theme t
 | Replay Theater | `/traces` | `POST /api/traces`, the trace list and by-id reads, `GET /api/demo/traces` | Play/pause replay, a data-flow ribbon from the submitted arguments, a risk meter, per-step risk and signals, and an incident card. Playback auto-pauses on the first step whose own risk is at least 0.5 |
 | Compare | `/compare` | `POST /api/compare` | Two score lists (comma or newline separated, or a built-in example pair), stat cards, a PASS/FAIL gate badge, and a paired-difference chart |
 | Evasion Lab | `/evasion` | `POST /api/evasion/specimens`, `GET /api/evasion/ledger`, `GET /api/demo/prompts` | The original specimen beside five mutated cards, each stamped caught or slipped past, and a ledger of demo-set bypass totals |
+
+Case Files merges the scan and trace lists by UTC instant. It normalizes slash-separated clocks with numeric offsets, including compact clocks and years below 100. It skips leading comments and comments before a time zone abbreviation or a decimal point in the clock or offset.
 
 The Compare example pair is labeled example input and lives in the UI. The API section defines demo endpoints only for prompts and traces. There is no compare file and no compare demo route in the contract. The numbers on the page are the `POST /api/compare` response.
 

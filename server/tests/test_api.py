@@ -525,6 +525,23 @@ def test_malformed_file_authority_returns_json_422(client: TestClient) -> None:
     assert client.get("/api/traces").json()["items"] == []
 
 
+@pytest.mark.parametrize("port", ["abc", "65536"], ids=["nonnumeric", "out-of-range"])
+def test_invalid_file_uri_port_is_rejected_before_storage(
+    client: TestClient, database_path: Path, port: str
+) -> None:
+    trace = {
+        "trace_id": "invalid-file-port",
+        "steps": [{"tool": "file_read", "args": {"path": f"file://localhost:{port}/tmp/a"}, "result": ""}],
+    }
+    response = client.post("/api/traces", json={"trace": trace})
+
+    assert response.status_code == 422, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == {"detail": "Malformed file URI authority"}
+    with closing(sqlite3.connect(database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM traces").fetchone() == (0,)
+
+
 def test_compare_preserves_finite_subnormal_regressions(client: TestClient) -> None:
     cases = (
         ([1e308, *([1e-323] * 5)], [1e308, *([0] * 5)], 0.05, (-1e-323, -1e-323, -5e-324)),

@@ -576,6 +576,7 @@ def _local_file_url(value: str) -> str | None:
         return None
     try:
         parsed = urlsplit(value)
+        _ = parsed.port  # urlsplit validates the port only when it is read.
     except ValueError as exc:
         raise InvalidFileReference("Malformed file URI authority") from exc
     if parsed.netloc.lower() not in _LOCAL_FILE_HOSTS or not parsed.path.startswith("/"):

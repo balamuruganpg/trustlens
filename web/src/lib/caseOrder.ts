@@ -9,13 +9,14 @@ const WEEK_DAY = new RegExp(String.raw`^(${YEAR})-?W(\d{2})(?:-?([1-7]))?$`)
 const ISO_CALENDAR_DAY = new RegExp(`^${CALENDAR_DAY}$`)
 // Include Python whitespace characters that ECMAScript leaves out of \s.
 const WHITESPACE = String.raw`[\s\u001c-\u001f\u0085]`
+const LEADING_WHITESPACE = new RegExp(`^${WHITESPACE}+`)
 const EDGE_WHITESPACE = new RegExp(`^${WHITESPACE}+|${WHITESPACE}+$`, 'g')
 const ALL_WHITESPACE = new RegExp(WHITESPACE, 'g')
 const WHITESPACE_CHARACTER = new RegExp(WHITESPACE)
 const FIELD_GAP = `${WHITESPACE}*`
 // '(' marks a comment between digits, right after an offset sign, inside a fraction,
-// or immediately before a fraction comma.
-const MARKED_GAP = new RegExp(String.raw`(?<=\d|[+-]|[.,])${WHITESPACE}+(?=\d|,)`, 'gu')
+// or immediately before a decimal separator.
+const MARKED_GAP = new RegExp(String.raw`(?<=\d|[+-]|[.,])${WHITESPACE}+(?=[\d.,])`, 'gu')
 const DIGIT_GAP = String.raw`\(*`
 // A comment mark or real whitespace between a sign or decimal point and the next digit.
 const COMMENT_MARK = String.raw`(?:${WHITESPACE}|\()*`
@@ -262,7 +263,7 @@ function normalizeCommentsAndZones(
   } else if (suffixComment && BARE_UTC_ZONES.test(uncommentedSuffix)) {
     normalizedSuffix = ' GMT'
     recoverCalendar = true
-  } else if (suffixComment && earlyCalendar && BARE_NATIVE_ZONE.test(uncommentedSuffix)) {
+  } else if (suffixComment && BARE_NATIVE_ZONE.test(uncommentedSuffix)) {
     normalizedSuffix = ` ${uncommentedSuffix}`
     recoverCalendar = true
   }
@@ -415,7 +416,11 @@ function joinZoneLetterComments(value: string): string {
 
 function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, signedOffsetFraction?: string] | null {
   date = joinZoneLetterComments(date)
-  const uncommented = maskParentheticals(date)
+  const masked = maskParentheticals(date)
+  // Skip leading comments while keeping the masked and original token indices in sync.
+  const start = LEADING_WHITESPACE.exec(masked)?.[0].length ?? 0
+  date = date.slice(start)
+  const uncommented = masked.slice(start)
   // Mark only gaps containing a comment and keep indices aligned with the original clock and zone.
   const marked = date === uncommented ? uncommented : uncommented.replace(MARKED_GAP, (gap, index: number) =>
     date.slice(index, index + gap.length) === gap ? gap : '('.repeat(gap.length),
@@ -490,11 +495,6 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   const nativePrefix = NATIVE_ZONE_OFFSETS[zoneName.toUpperCase()]
   if (nativePrefix && !(prefixLabel || label)) return [date, 0]
   if (!hasOnlyZoneLabels(prefixLabel) || !hasOnlyZoneLabels(label)) return [date, 0]
-  // Preserve native parsing for the existing slash form with a plain hour/minute offset.
-  if (
-    separator === '/' && !zoneName && !nativeOffset && zoneMinute.length === 2 && minutes < 60 &&
-    zoneSecond === undefined && fraction.length <= 4 && !offsetFraction
-  ) return [date, 0]
   const minuteCarry = minutes >= 60 ? 60 : 0
   const normalizedMinute = String(minutes - minuteCarry).padStart(2, '0')
   const offsetSeconds = seconds + minuteCarry * 60
