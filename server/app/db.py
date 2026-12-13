@@ -7,7 +7,7 @@ import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,8 +27,7 @@ _TIMESTAMP_CLOCK = re.compile(
     r"(\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?))"
     # Only ASCII digits are ambiguous after an extended week weekday.
     r"(?:\s+|[^0-9]|(?<!-W\d{2}-[1-7])[0-9])(\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?)"
-    # A numeric offset can follow a whole-second clock or a fractional clock.
-    rf"(?:[.,](\d+)|(?={_OFFSET_WHITESPACE}{_NUMERIC_OFFSET}$))"
+    rf"(?:[.,](\d+)|(?=[Zz]?$|{_OFFSET_WHITESPACE}{_NUMERIC_OFFSET}$))"
 )
 
 
@@ -58,14 +57,31 @@ def _translate(exc: sqlite3.OperationalError) -> Exception:
 def _history_timestamp(value: str) -> str:
     """Sort stored timestamps by UTC instant, retaining all fractional digits."""
     text = value.strip()
+    # Shifting by a Gregorian cycle preserves the calendar while giving datetime
+    # room to parse years 0 and 10000 and apply offsets across their boundaries.
+    year_shift = 0
+    if text.startswith("0000-"):
+        text = f"0400{text[4:]}"
+        year_shift = -400
+    elif text.startswith("+010000-"):
+        text = f"9600{text[7:]}"
+        year_shift = 400
+
     fraction = ""
+    end_of_day = False
     if match := _TIMESTAMP_CLOCK.match(text):
         day, clock, digits = match.groups()
         fraction = (digits or "").rstrip("0")
+        if clock.startswith("24"):
+            if clock[2:].replace(":", "").strip("0") or fraction:
+                return value
+            clock = "00"
+            end_of_day = True
         suffix = text[match.end() :]
-        if offset := _OFFSET_SUFFIX.fullmatch(suffix):
-            suffix = offset[1]
-        text = f"{day}T{clock}{suffix}"
+        numeric_offset = _OFFSET_SUFFIX.fullmatch(suffix)
+        if digits is not None or end_of_day or numeric_offset:
+            suffix = numeric_offset[1] if numeric_offset else suffix
+            text = f"{day}T{clock}{suffix}"
     if text.endswith("z"):
         text = text[:-1] + "Z"
     try:
@@ -73,23 +89,25 @@ def _history_timestamp(value: str) -> str:
     except (ValueError, OverflowError):
         return value
 
-    utc_day = None
+    if timestamp.year in (1, 9999):
+        shift = 400 if timestamp.year == 1 else -400
+        timestamp = timestamp.replace(year=timestamp.year + shift)
+        year_shift -= shift
     if offset := timestamp.utcoffset():
         timestamp = timestamp.replace(tzinfo=None)
         # Apply the offset to the clock's microseconds and keep any finer digits.
         if offset.microseconds and fraction:
             timestamp = timestamp.replace(microsecond=int(fraction[:6].ljust(6, "0")))
-        try:
-            timestamp -= offset
-        except OverflowError:
-            # Offsets are under 24 hours, so only these two UTC dates are outside datetime's range.
-            # ':' sorts after '9' in SQLite, putting year 10000 after the four-digit years.
-            utc_day = "0000-12-31" if offset.days >= 0 else ":10000-01-01"
-            timestamp = timestamp.replace(year=2000) - offset
+        timestamp -= offset
         if offset.microseconds:
             fraction = f"{timestamp.microsecond:06d}{fraction[6:]}".rstrip("0")
-    day = utc_day or timestamp.date().isoformat()
-    return f"{day}T{timestamp.time().isoformat(timespec='seconds')}.{fraction}"
+    if end_of_day:
+        timestamp += timedelta(days=1)
+    day = timestamp.date().isoformat()
+    year = timestamp.year + year_shift
+    # ':' sorts after '9' in SQLite, putting five-digit years after four-digit years.
+    sort_year = f":{year}" if year >= 10000 else f"{year:04d}"
+    return f"{sort_year}{day[4:]}T{timestamp.time().isoformat(timespec='seconds')}.{fraction}"
 
 
 class Database:

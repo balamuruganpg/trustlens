@@ -46,7 +46,7 @@ _HOMOGLYPHS = str.maketrans(
 def _word_spans(text: str) -> Iterator[tuple[int, int]]:
     start: int | None = None
     for index, char in enumerate(text):
-        if char.isalnum() or char == "_":
+        if char.isalpha() or char.isdigit() or char == "_":
             if start is None:
                 start = index
         elif start is not None and not category(char).startswith("M"):

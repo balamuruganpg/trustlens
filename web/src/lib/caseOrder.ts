@@ -57,6 +57,10 @@ const SIGNED_ZONE_COMMENTS = new RegExp(
   'u',
 )
 const OFFSET = String.raw`[+-](?:${CLOCK}|\d{2}:\d)(?:[.,]\d+)?`
+const ZONED_SLASH_CLOCK_PREFIX = new RegExp(
+  String.raw`^(\d{4})/(\d{1,2})/(\d{1,2})(?:${WHITESPACE}*[/Tt]${WHITESPACE}*|${WHITESPACE}+)` +
+  String.raw`(?=${CLOCK}(?:[.,]\d+)?${WHITESPACE}*${OFFSET}(?:${ZONE_LABEL})?$)`, 'su',
+)
 // A comment beside a colon is whitespace in the marked string, same as the named-offset scanner.
 const SHORT_COLON_OFFSET = `${SHORT_OFFSET_FIELD}${FIELD_GAP}:${FIELD_GAP}${SHORT_OFFSET_FIELD}`
 const SHORT_OFFSET = `${OFFSET_DIGIT_PAIR}(?:${DIGIT_GAP}${OFFSET_DIGIT_PAIR})?|${SHORT_COLON_OFFSET}`
@@ -86,7 +90,8 @@ const COMMENTED_CLOCK_PREFIX = new RegExp(
 const LEGACY_NUMBER = String.raw`\d(?:${FIELD_GAP}\d)?(?!\d)`
 const LEGACY_CLOCK_PREFIX = new RegExp(
   String.raw`^(${COMMENTED_YEAR}(?:${FIELD_GAP}\.${FIELD_GAP}${LEGACY_NUMBER}${FIELD_GAP}\.${FIELD_GAP}${LEGACY_NUMBER}|` +
-  String.raw`${FIELD_GAP}/${FIELD_GAP}${LEGACY_NUMBER}${FIELD_GAP}/${FIELD_GAP}${LEGACY_NUMBER}))` +
+  String.raw`${FIELD_GAP}/${FIELD_GAP}${LEGACY_NUMBER}${FIELD_GAP}/${FIELD_GAP}${LEGACY_NUMBER})|` +
+  String.raw`${LEGACY_NUMBER}${FIELD_GAP}/${FIELD_GAP}${LEGACY_NUMBER}${FIELD_GAP}/${FIELD_GAP}${COMMENTED_YEAR})` +
   String.raw`(${FIELD_GAP}[./]${FIELD_GAP}|${WHITESPACE}+)${CLOCK}([.,]\d+)?`, 'u',
 )
 const MONTH_NAME = String.raw`\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[A-Za-z]*\b`
@@ -241,6 +246,7 @@ function normalizeCommentsAndZones(
   const maskedSuffix = uncommented.slice(clockEnd)
   const uncommentedSuffix = maskedSuffix.replace(EDGE_WHITESPACE, '')
   const suffixComment = clockSuffix !== maskedSuffix
+  const commentedNativeZone = suffixComment && BARE_NATIVE_ZONE.test(uncommentedSuffix)
   const normalizedSeparator = separator.replace(EDGE_WHITESPACE, '') || ' '
   const normalizedDay = dayComment ? day.replace(ALL_WHITESPACE, '') : day
   const earlyCalendar = normalizedDay.startsWith('00') && ISO_CALENDAR_DAY.test(normalizedDay)
@@ -263,7 +269,7 @@ function normalizeCommentsAndZones(
   } else if (suffixComment && BARE_UTC_ZONES.test(uncommentedSuffix)) {
     normalizedSuffix = ' GMT'
     recoverCalendar = true
-  } else if (suffixComment && BARE_NATIVE_ZONE.test(uncommentedSuffix)) {
+  } else if (commentedNativeZone) {
     normalizedSuffix = ` ${uncommentedSuffix}`
     recoverCalendar = true
   }
@@ -315,9 +321,9 @@ function normalizeCommentsAndZones(
       }
     }
   }
-  // Keep a month-name clock on the native path unless a comment split its fraction or named offset.
+  // Repair comments that split a month-name clock's fraction or interfere with its zone.
   if (
-    monthNameClock && !fractionComment && !recoveredCommentedNamed &&
+    monthNameClock && !fractionComment && !commentedNativeZone && !recoveredCommentedNamed &&
     (!recoverUnprefixed || withSeconds)
   ) return date
   const isoDay = monthNameOffsetNeedsIso ? monthNameToIso(normalizedDay) : null
@@ -327,7 +333,7 @@ function normalizeCommentsAndZones(
   // A recovered month-name offset must survive: native reads `GMT+23:5(x)9` as `+23:05`.
   if (
     normalizedSuffix && !recoveredCommentedNamed && (calendarDay.length !== 10 || calendarDay.startsWith('00')) &&
-    fraction.length <= 4 && !dayComment && !fractionComment &&
+    fraction.length <= 4 && !dayComment && !fractionComment && !commentedNativeZone &&
     !(recoverCalendar && ISO_CALENDAR_DAY.test(calendarDay)) && Number.isFinite(Date.parse(date))
   ) return date
 
@@ -430,6 +436,10 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   // The last explicit GMT/UTC/UT/Z offset outside comments controls the range check.
   if (finalOffset && prefixedOffsetSeconds(finalOffset[2], finalOffset[3], finalOffset[4]) >= 86_400) return null
   date = normalizeCommentsAndZones(date, uncommented, marked, finalOffset)
+  // Route zoned year-first slash dates through the stored parser for compact clocks and early years.
+  date = date.replace(ZONED_SLASH_CLOCK_PREFIX, (_, year: string, month: string, day: string) =>
+    `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}T`,
+  )
 
   // A named zero offset also applies to a date without a clock.
   const namedUtc = NAMED_UTC_SUFFIX.exec(date)

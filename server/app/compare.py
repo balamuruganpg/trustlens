@@ -45,7 +45,8 @@ def compare_scores(
         for _ in range(10_000)
     )
     mean_denominator = n * denominator
-    tail = Fraction(alpha) / 2
+    # Use the decimal value of alpha to avoid shifting the percentile rank.
+    tail = Fraction(str(alpha)) / 2
     low = _percentile(samples, tail)
     high = _percentile(samples, 1 - tail)
     ci_high = float(high / mean_denominator)

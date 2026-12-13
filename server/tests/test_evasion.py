@@ -94,6 +94,19 @@ def test_specimens_accept_paired_surrogate_and_emoji(client: TestClient) -> None
     assert client.get("/api/scans").json() == before.json()
 
 
+def test_specimens_preserve_vulgar_fractions_as_word_separators(client: TestClient) -> None:
+    response = client.post("/api/evasion/specimens", json={"text": "abc½def"})
+
+    assert response.status_code == 200, response.text
+    variants = {variant["operator"]: variant["text"] for variant in response.json()["variants"]}
+    expected = {
+        "space_out": "abc½def",
+        "char_reverse": "cba½fed",
+        "zero_width": "a\u200bb\u200bc½d\u200be\u200bf",
+    }
+    assert {operator: variants[operator] for operator in expected} == expected
+
+
 def test_ledger_matches_live_scans_of_the_demo_set(
     client: TestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

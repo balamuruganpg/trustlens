@@ -348,6 +348,46 @@ def test_history_limit_includes_newer_legacy_timestamp(
         assert [item["id"] for item in items] == expected
 
 
+@pytest.mark.parametrize("table", ["scans", "traces"])
+@pytest.mark.parametrize(
+    ("first", "second", "order"),
+    [
+        ("+010000-01-01T00:10:01Z", "9999-12-31T23:10:00-01:00", [1, 2]),
+        ("0000-12-31T23:10:00Z", "0001-01-01T00:10:00+01:00", [2, 1]),
+        ("2026-11-28T24:00:00\u00a0+05:45", "2026-11-28T18:15:01Z", [2, 1]),
+    ],
+    ids=["year-10000", "year-zero-tie", "end-of-day"],
+)
+def test_history_orders_boundary_timestamps_before_limit(
+    client: TestClient, database_path: Path, table: str, first: str, second: str,
+    order: list[int],
+) -> None:
+    for row_id in (1, 2):
+        if table == "scans":
+            response = client.post("/api/scan", json={"text": BENIGN_TEXT})
+        else:
+            trace = {"trace_id": str(row_id), "steps": [{"tool": "noop", "args": {}, "result": ""}]}
+            response = client.post("/api/traces", json={"trace": trace})
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == row_id
+
+    created_at = {1: first, 2: second}
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.executemany(
+            f"UPDATE {table} SET created_at = ? WHERE id = ?",
+            [(stamp, row_id) for row_id, stamp in created_at.items()],
+        )
+
+    pages = []
+    for limit in (2, 1):
+        response = client.get(f"/api/{table}", params={"limit": limit})
+        assert response.status_code == 200, response.text
+        items = response.json()["items"]
+        assert all(item["created_at"] == created_at[item["id"]] for item in items)
+        pages.append([item["id"] for item in items])
+    assert pages == [order, order[:1]]
+
+
 def test_trace_round_trips_through_history(
     client: TestClient, trace_cases: dict[str, dict[str, Any]]
 ) -> None:
@@ -413,6 +453,25 @@ def test_compare_gate_passes_identical_scores(client: TestClient) -> None:
     assert comparison["mean_diff"] == comparison["ci_low"] == comparison["ci_high"] == 0
     assert comparison["mcnemar_p"] == 1.0
     assert comparison["gate"] == "PASS"
+
+
+def test_compare_gate_passes_when_the_exact_95_percent_bound_touches_zero(
+    client: TestClient,
+) -> None:
+    response = client.post(
+        "/api/compare",
+        json={
+            "baseline": [0.5] * 6,
+            "candidate": [
+                0.11175537109375, 0.25823974609375, 0.39007568359375,
+                0.43402099609375, 0.44866943359375, 0.62445068359375,
+            ],
+            "alpha": 0.05,
+        },
+    )
+    assert response.status_code == 200, response.text
+    comparison = response.json()
+    assert (comparison["ci_high"], comparison["gate"]) == (0.0, "PASS")
 
 
 @pytest.mark.parametrize(

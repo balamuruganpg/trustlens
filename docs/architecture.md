@@ -103,7 +103,7 @@ The engine call in that diagram is the data flow. The spec does not publish Prom
 
 A comparison **case passes** when its score is **≥ 0.5**. The spec considers and then drops a different rule (`score > 0` unless the case is strictly 0/1). The gate does not follow the p-value. The gate is **FAIL** when the returned upper bound `ci_high` is **< 0** (candidate worse) and **PASS** otherwise, including a CI that touches zero or sits entirely above zero.
 
-Compare uses exact paired differences and interpolates the bootstrap percentiles before rounding the returned statistics to floats. A negative upper bound that rounds to `-0.0` yields **PASS**, and a returned upper bound of `-5e-324` yields **FAIL**. A statistic that exceeds the finite float range produces JSON `422`.
+Compare uses exact paired differences and decimal `alpha` to calculate the bootstrap percentile ranks. It interpolates those percentiles before rounding the returned statistics to floats. A negative upper bound that rounds to `-0.0` yields **PASS**, and a returned upper bound of `-5e-324` yields **FAIL**. A statistic that exceeds the finite float range produces JSON `422`.
 
 That "candidate worse" clause is what fixes the sign of `mean_diff`: negative means the candidate mean is below the baseline mean. The spec does not write the subtraction on its own line. `contract-tests/` locks `mean_diff = candidate_mean - baseline_mean` for that reason, and says so next to the assertion.
 
@@ -135,7 +135,9 @@ All bodies are JSON. Prefix `/api`.
 
 `POST /api/scan` is the one singular create path. The collection and the by-id read are `/api/scans`. Traces use `/api/traces` for create, list, and by-id.
 
-Compare requests in the spec include `"alpha": 0.05`. The written method is a 95% interval. The spec does not say what a different alpha does.
+Compare defaults to `alpha = 0.05` for a 95% interval. An `alpha` between 0 and 1 sets the total probability split equally across the two tails.
+
+The Evasion Lab operators `space_out`, `char_reverse`, and `zero_width` use runs of Unicode letters, digits, and underscores. Combining marks stay attached to their base character. Vulgar fractions and other numbers outside the digit set act as separators.
 
 Demo responses are lists. The spec's phrase is "empty lists", including when the files are absent. Prompt rows are JSONL objects `{"text", "label", "category"}`. Trace rows are full trace objects (`trace_id`, `steps` of `tool` / `args` / `result`) plus `label`.
 
@@ -145,7 +147,7 @@ One SQLite file, `server/trustlens.db`, overridable with `TRUSTLENS_DB`. The tab
 
 Compare results are not given a table. Insights are computed from stored trace rows and from **case** scans. Clause rows are the scored sentences of a dissection, so they are left out of the case list and out of the overview counts.
 
-The scan and trace lists normalize `created_at` into a UTC sort key in SQLite before applying `LIMIT`. Numeric offsets may have preceding whitespace, including nonbreaking spaces. The key preserves fractional clock precision and orders offsets that cross into year 0 or 10000. The API returns the original stored timestamp.
+The scan and trace lists normalize `created_at` into a UTC sort key in SQLite before applying `LIMIT`. End-of-day `24:00:00` is the next day's midnight. Numeric offsets may have preceding whitespace, including nonbreaking spaces. The key preserves fractional clock precision and handles dates stored directly in year 0 or 10000 as well as offsets that roll into those years. Equal instants sort by descending ID. The API returns the original stored timestamp.
 
 The spec does not say whether a relative `TRUSTLENS_DB` or the default path is resolved from the repository root or from the process working directory. The runbook recommends an absolute path. See `docs/integration-checklist.md`.
 
@@ -161,7 +163,7 @@ The shell is the Inspection Theater: left nav, the name **TrustLens**, a theme t
 | Compare | `/compare` | `POST /api/compare` | Two score lists (comma or newline separated, or a built-in example pair), stat cards, a PASS/FAIL gate badge, and a paired-difference chart |
 | Evasion Lab | `/evasion` | `POST /api/evasion/specimens`, `GET /api/evasion/ledger`, `GET /api/demo/prompts` | The original specimen beside five mutated cards, each stamped caught or slipped past, and a ledger of demo-set bypass totals |
 
-Case Files merges the scan and trace lists by UTC instant. It normalizes slash-separated clocks with numeric offsets, including compact clocks and years below 100. It skips leading comments and comments before a time zone abbreviation or a decimal point in the clock or offset.
+Case Files merges the scan and trace lists by UTC instant. It normalizes slash-separated dates and clocks with numeric offsets, including compact clocks and years below 100. It preserves fractional digits when a comment precedes the decimal point, including on month-first dates. Comments before a time zone abbreviation on month-name dates and leading comments also preserve the instant.
 
 The Compare example pair is labeled example input and lives in the UI. The API section defines demo endpoints only for prompts and traces. There is no compare file and no compare demo route in the contract. The numbers on the page are the `POST /api/compare` response.
 
