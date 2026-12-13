@@ -415,6 +415,33 @@ def test_compare_gate_passes_identical_scores(client: TestClient) -> None:
     assert comparison["gate"] == "PASS"
 
 
+@pytest.mark.parametrize(
+    ("baseline", "candidate", "expected_ci_high"),
+    [
+        ([5e-324, 5e-324, 5e-324, 0.0, 0.0, 0.0], [0.0] * 6, -0.0),
+        ([5e-324, 5e-324], [0.0, 0.0], -5e-324),
+        ([0.0, 0.5, 1.0], [0.0, 0.5, 1.0], 0.0),
+        ([1.0, 0.75, 0.5, 0.25], [0.75, 0.5, 0.25, 0.0], -0.25),
+    ],
+    ids=["negative-zero", "negative-subnormal", "all-ties", "clear-regression"],
+)
+def test_compare_gate_matches_returned_ci_high(
+    client: TestClient,
+    baseline: list[float],
+    candidate: list[float],
+    expected_ci_high: float,
+) -> None:
+    response = client.post(
+        "/api/compare", json={"baseline": baseline, "candidate": candidate, "alpha": 0.05}
+    )
+
+    assert response.status_code == 200, response.text
+    comparison = response.json()
+    ci_high = comparison["ci_high"]
+    assert ci_high.hex() == expected_ci_high.hex()
+    assert comparison["gate"] == ("FAIL" if ci_high < 0 else "PASS")
+
+
 def test_compare_rejects_unequal_lengths(client: TestClient) -> None:
     response = client.post(
         "/api/compare", json={"baseline": [0.8, 0.7], "candidate": [0.8, 0.7, 0.9]}
@@ -511,7 +538,7 @@ def test_compare_preserves_finite_subnormal_regressions(client: TestClient) -> N
         assert response.status_code == 200, response.text
         result = response.json()
         assert tuple(result[field] for field in ("mean_diff", "ci_low", "ci_high")) == expected
-        assert result["gate"] == "FAIL"
+        assert result["gate"] == ("FAIL" if result["ci_high"] < 0 else "PASS")
 
 
 def test_trace_arguments_reject_nonfinite_json_numbers(

@@ -101,9 +101,9 @@ The engine call in that diagram is the data flow. The spec does not publish Prom
 | Agent trace | AgentSentinel, pip-installed from its GitHub repo | `POST /api/traces` | Replay Theater: score, flagged, categories, signals, per-step risk, playback that stops on the first dangerous step |
 | Paired comparison | Server code, stdlib only. Paired bootstrap 95% CI on the mean difference, 10,000 resamples, seed 13. McNemar's exact test | `POST /api/compare` | Means, difference, CI, McNemar p, gate |
 
-A comparison **case passes** when its score is **≥ 0.5**. The spec considers and then drops a different rule (`score > 0` unless the case is strictly 0/1). The gate does not follow the p-value. The gate is **FAIL** when the CI upper bound is **< 0** (candidate worse) and **PASS** otherwise, including a CI that touches zero or sits entirely above zero.
+A comparison **case passes** when its score is **≥ 0.5**. The spec considers and then drops a different rule (`score > 0` unless the case is strictly 0/1). The gate does not follow the p-value. The gate is **FAIL** when the returned upper bound `ci_high` is **< 0** (candidate worse) and **PASS** otherwise, including a CI that touches zero or sits entirely above zero.
 
-Compare uses exact paired differences and interpolates the bootstrap percentiles before rounding the returned statistics to floats. The gate uses the upper bound before rounding, so a negative bound that rounds to `-0.0` still produces **FAIL**. A statistic that exceeds the finite float range produces JSON `422`.
+Compare uses exact paired differences and interpolates the bootstrap percentiles before rounding the returned statistics to floats. A negative upper bound that rounds to `-0.0` yields **PASS**, and a returned upper bound of `-5e-324` yields **FAIL**. A statistic that exceeds the finite float range produces JSON `422`.
 
 That "candidate worse" clause is what fixes the sign of `mean_diff`: negative means the candidate mean is below the baseline mean. The spec does not write the subtraction on its own line. `contract-tests/` locks `mean_diff = candidate_mean - baseline_mean` for that reason, and says so next to the assertion.
 

@@ -48,6 +48,7 @@ def compare_scores(
     tail = Fraction(alpha) / 2
     low = _percentile(samples, tail)
     high = _percentile(samples, 1 - tail)
+    ci_high = float(high / mean_denominator)
 
     baseline_only = sum(before >= 0.5 > after for before, after in pairs)
     candidate_only = sum(after >= 0.5 > before for before, after in pairs)
@@ -57,9 +58,9 @@ def compare_scores(
         candidate_mean=mean(candidate),
         mean_diff=sum(diffs) / mean_denominator,
         ci_low=float(low / mean_denominator),
-        ci_high=float(high / mean_denominator),
+        ci_high=ci_high,
         mcnemar_p=_mcnemar_exact(baseline_only, candidate_only),
-        gate="FAIL" if high < 0 else "PASS",
+        gate="FAIL" if ci_high < 0 else "PASS",
     )
 
 
