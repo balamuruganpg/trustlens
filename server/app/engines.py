@@ -177,10 +177,12 @@ def _annotate_trace(
     with no local evidence has risk 0.
     """
     rows = tuple(_trace_steps(trace["steps"]))
+    # A malformed file URI authority is rejected on every structured path
+    # argument the trace records, including nested steps and tools outside
+    # the read and file_write families. The exception is raised before storage.
     for _, step, _ in rows:
-        if step.family_name in READ_TOOLS or step.family_name == "file_write":
-            for path in _path_candidates(step):
-                _local_file_url(path)
+        for path in _path_candidates(step):
+            _local_file_url(path)
     if not rows:
         return [StepAnnotation(index, tool, 0.0, []) for index, tool in enumerate(tools)]
 

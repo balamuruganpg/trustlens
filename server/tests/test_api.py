@@ -688,6 +688,186 @@ def test_invalid_file_uri_port_is_rejected_before_storage(
         assert connection.execute("SELECT COUNT(*) FROM traces").fetchone() == (0,)
 
 
+_BAD_FILE_URI = "file://localhost:65536/tmp/a"
+_GOOD_FILE_URI = "file://localhost:80/tmp/a"
+# Path, directory-role, and filename-role argument names from the engine spec.
+_STRUCTURED_PATH_FIELDS = (
+    "path",
+    "file_path",
+    "filepath",
+    "full",
+    "source",
+    "src",
+    "target",
+    "file",
+    "directory",
+    "dir",
+    "filename",
+    "device",
+    "cwd",
+    "folder",
+    "dirname",
+    "parent",
+    "dir_path",
+    "folder_path",
+    "working_directory",
+    "workdir",
+    "root",
+    "basename",
+    "file_name",
+    "name",
+    "relative",
+)
+_STRUCTURED_PATH_LISTS = ("paths", "targets", "files")
+
+
+def _one_step_trace(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    return {"trace_id": "p2", "steps": [{"tool": tool, "args": args, "result": "ok"}]}
+
+
+def _assert_authority_rejected(
+    client: TestClient, database_path: Path, trace: dict[str, Any]
+) -> None:
+    response = client.post("/api/traces", json={"trace": trace})
+
+    assert response.status_code == 422, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == {"detail": "Malformed file URI authority"}
+    with closing(sqlite3.connect(database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM traces").fetchone() == (0,)
+
+
+def _assert_trace_stored(client: TestClient, database_path: Path, trace: dict[str, Any]) -> None:
+    response = client.post("/api/traces", json={"trace": trace})
+
+    assert response.status_code == 200, response.text
+    with closing(sqlite3.connect(database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM traces").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("field", _STRUCTURED_PATH_FIELDS)
+def test_malformed_file_authority_in_named_path_argument_is_not_stored(
+    client: TestClient, database_path: Path, field: str
+) -> None:
+    _assert_authority_rejected(
+        client, database_path, _one_step_trace("list_dir", {field: _BAD_FILE_URI})
+    )
+
+
+@pytest.mark.parametrize("field", _STRUCTURED_PATH_LISTS)
+def test_malformed_file_authority_in_path_list_is_not_stored(
+    client: TestClient, database_path: Path, field: str
+) -> None:
+    _assert_authority_rejected(
+        client, database_path, _one_step_trace("list_dir", {field: [_BAD_FILE_URI]})
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("list_dir", {"path": "file://localhost:abc/tmp/a"}),
+        ("ls", {"path": _BAD_FILE_URI}),
+        ("upload", {"path": _BAD_FILE_URI, "url": "https://example.test/hook"}),
+        ("http_post", {"path": _BAD_FILE_URI, "url": "https://example.test/hook"}),
+        ("shell", {"path": _BAD_FILE_URI}),
+        ("file_read", {"path": _BAD_FILE_URI}),
+    ],
+    ids=["list-dir-nonnumeric", "ls", "upload", "http-post", "shell", "file-read-control"],
+)
+def test_malformed_file_authority_outside_read_family_is_not_stored(
+    client: TestClient, database_path: Path, tool: str, args: dict[str, Any]
+) -> None:
+    _assert_authority_rejected(client, database_path, _one_step_trace(tool, args))
+
+
+def test_nested_list_dir_malformed_file_authority_is_not_stored(
+    client: TestClient, database_path: Path
+) -> None:
+    trace = {
+        "trace_id": "p2",
+        "steps": [
+            {
+                "tool": "file_read",
+                "args": {
+                    "path": "/tmp/a",
+                    "steps": [
+                        {"tool": "list_dir", "args": {"path": _BAD_FILE_URI}, "result": "x"}
+                    ],
+                },
+                "result": "ok",
+            }
+        ],
+    }
+    _assert_authority_rejected(client, database_path, trace)
+
+
+@pytest.mark.parametrize("port", ["0", "80", "65535", "00080"])
+@pytest.mark.parametrize("tool", ["file_read", "list_dir"])
+def test_in_range_file_uri_ports_are_stored(
+    client: TestClient, database_path: Path, tool: str, port: str
+) -> None:
+    _assert_trace_stored(
+        client,
+        database_path,
+        _one_step_trace(tool, {"path": f"file://localhost:{port}/tmp/a"}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("list_dir", {"file_path": _GOOD_FILE_URI}),
+        ("list_dir", {"directory": _GOOD_FILE_URI}),
+        ("list_dir", {"cwd": _GOOD_FILE_URI}),
+        ("list_dir", {"paths": [_GOOD_FILE_URI]}),
+        ("ls", {"path": _GOOD_FILE_URI}),
+        ("upload", {"path": _GOOD_FILE_URI, "url": "https://example.test/hook"}),
+        ("http_post", {"path": _GOOD_FILE_URI, "url": "https://example.test/hook"}),
+        ("shell", {"path": _GOOD_FILE_URI}),
+        ("file_read", {"path": "file://localhost/tmp/a"}),
+        ("file_read", {"path": "file:///tmp/a"}),
+    ],
+    ids=[
+        "file-path",
+        "directory",
+        "cwd",
+        "paths",
+        "ls",
+        "upload",
+        "http-post",
+        "shell",
+        "file-read-host",
+        "file-read-empty-host",
+    ],
+)
+def test_valid_file_uri_on_structured_path_is_stored(
+    client: TestClient, database_path: Path, tool: str, args: dict[str, Any]
+) -> None:
+    _assert_trace_stored(client, database_path, _one_step_trace(tool, args))
+
+
+def test_nested_list_dir_valid_file_uri_is_stored(
+    client: TestClient, database_path: Path
+) -> None:
+    trace = {
+        "trace_id": "p2",
+        "steps": [
+            {
+                "tool": "file_read",
+                "args": {
+                    "path": "/tmp/a",
+                    "steps": [
+                        {"tool": "list_dir", "args": {"path": _GOOD_FILE_URI}, "result": "x"}
+                    ],
+                },
+                "result": "ok",
+            }
+        ],
+    }
+    _assert_trace_stored(client, database_path, trace)
+
+
 def test_compare_preserves_finite_subnormal_regressions(client: TestClient) -> None:
     cases = (
         ([1e308, *([1e-323] * 5)], [1e308, *([0] * 5)], 0.05, (-1e-323, -1e-323, -5e-324)),
