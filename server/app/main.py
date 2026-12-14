@@ -1,18 +1,21 @@
 """TrustLens HTTP API."""
 
+import json
 import math
 import os
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.routing import APIRoute
 from pydantic import (
     BaseModel,
     BeforeValidator,
@@ -148,10 +151,57 @@ class TraceRequest(BaseModel):
 FiniteNumber = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 
 
+def _json_decimal(token: str) -> Decimal | float:
+    try:
+        return Decimal(token)
+    except InvalidOperation:
+        # Decimal has its own exponent limits. Keep normal JSON float handling there.
+        return float(token)
+
+
+class _CompareJSONRequest(Request):
+    async def json(self) -> Any:
+        if not hasattr(self, "_json"):
+            self._json = json.loads(await self.body(), parse_float=_json_decimal)
+        return self._json
+
+
+class _CompareRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            return await handler(_CompareJSONRequest(request.scope, request.receive))
+
+        return handle
+
+
+def _require_numeric_alpha(value: object) -> object:
+    if isinstance(value, bool) or not isinstance(value, (Decimal, int, float)):
+        raise PydanticCustomError("float_type", "Input should be a valid number")
+    return value
+
+
+AlphaNumber = Annotated[float, Field(gt=0, lt=1)]
+
+
 class CompareRequest(BaseModel):
     baseline: Annotated[list[FiniteNumber], Field(min_length=2)]
     candidate: Annotated[list[FiniteNumber], Field(min_length=2)]
-    alpha: Annotated[FiniteNumber, Field(gt=0, lt=1)] = 0.05
+    alpha: Annotated[
+        Decimal,
+        Field(gt=0, lt=1),
+        BeforeValidator(_require_numeric_alpha, json_schema_input_type=AlphaNumber),
+    ] = Field(default=0.05, validate_default=True)
+
+    @field_validator("alpha")
+    @classmethod
+    def require_positive_float_range(cls, alpha: Decimal) -> Decimal:
+        # Keep the previous lower limit. Converting a tiny exponent to a Fraction
+        # otherwise allocates a denominator whose size is controlled by the exponent.
+        if not float(alpha):
+            raise ValueError("alpha must be greater than zero at float precision")
+        return alpha
 
     @model_validator(mode="after")
     def require_equal_lengths(self) -> "CompareRequest":
@@ -316,12 +366,18 @@ def get_trace(id: URLInteger, db: DB) -> Trace:
     return Trace.model_validate(_get_or_404(db, "traces", id))
 
 
-@app.post("/api/compare")
+_compare_router = APIRouter(route_class=_CompareRoute)
+
+
+@_compare_router.post("/api/compare")
 def compare(body: CompareRequest) -> Comparison:
     try:
         return compare_scores(body.baseline, body.candidate, body.alpha)
     except OverflowError as exc:
         raise HTTPException(status_code=422, detail="Comparison exceeds the finite float range") from exc
+
+
+app.include_router(_compare_router)
 
 
 @app.get("/api/insights/overview")

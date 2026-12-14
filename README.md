@@ -15,11 +15,11 @@
 
 | Page | What you see |
 | --- | --- |
-| **Case Files** | Every dissection and every trace is one case with a one-line story — *"Read sensitive data, then sent it out — flagged at 0.85"* — plus an intake block to inspect something new and one-click demo cases. Cases are ordered by UTC instant, including legacy timestamps. Clause scores stay on the dissection. Totals shrink to a single slim strip. |
+| **Case Files** | Every dissection and every trace is one case with a one-line story — *"Read sensitive data, then sent it out — flagged at 0.85"* — plus an intake block to inspect something new and one-click demo cases. Cases are ordered by UTC instant, including slash dates with compact clocks and offsets with submicrosecond digits. Clause scores stay on the dissection. Totals shrink to a single slim strip. |
 | **Replay Theater** | Press play and an agent trace replays frame by frame: a data-flow ribbon follows data from a file to an external host, a risk meter climbs, and playback **auto-pauses on the first step whose own evidence reaches 0.5** with an incident card that names the pattern and links the steps that form it. |
 | **Dissection** | A prompt is split into clauses and each clause is scored on its own, so the one attack sentence lights up red inside a normal paragraph, with an evidence panel explaining every signal in plain English. Opening a stored dissection reads the prompt back from the scan and does not file the clauses again. |
 | **Compare** | Paired model comparison, PromptRegress-style: mean difference with a bootstrap 95% CI (10,000 resamples), McNemar's exact test, and a PASS/FAIL gate badge with a paired-difference chart. |
-| **Evasion Lab** (`/evasion`) | Pick a demo prompt and inspect the original beside its five mutated specimens, stamped with PromptWarden's verdict and score. The robustness ledger measures bypasses on the shipped demo set live. |
+| **Evasion Lab** (`/evasion`) | Pick a demo prompt or submit your own nonblank text. Inspect the original beside its five mutated specimens, stamped with PromptWarden's verdict and score. The robustness ledger measures bypasses on the shipped demo set live. |
 
 ## Screenshots
 
@@ -77,6 +77,6 @@ The `trustlens` service publishes port 8000. SQLite is the named volume `trustle
 ## Honest notes
 
 - Every number in the UI comes from an API response or a labeled demo file — nothing is hard-coded or invented.
-- The comparison gate reports `FAIL` when the returned bootstrap upper bound is below zero. An upper bound of zero yields `PASS`.
+- Compare uses the submitted decimal `alpha` to calculate the bootstrap interval. The gate reports `FAIL` when the returned upper bound is below zero. An upper bound of zero yields `PASS`.
 - Demo PII is obviously fake (test card numbers, `example.com` addresses).
 - The Evasion Lab ledger covers `demo/prompts.jsonl`. Its bypass rate uses variants of flagged originals as the denominator. The word-based operators preserve separators such as vulgar fractions. See the TrustBreaker and PromptWarden project READMEs for their published corpus benchmarks. TrustLens implements the five operators directly in `server/app/mutations.py` under TrustBreaker's names, using only the Python standard library.

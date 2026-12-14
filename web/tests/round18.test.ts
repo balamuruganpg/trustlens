@@ -74,7 +74,7 @@ test('slash-separated fractional clocks retain UTC with Z, a named zero offset, 
 
 test('single-character date-clock separators retain nine digits through offset conversion', () =>
   inTimeZone('America/St_Johns', async () => {
-    const exact = '2026-11-28T12:00:00.123458789Z'
+    const exact = '2026-11-28T12:00:00.123459689Z'
     for (const separator of ['/', '@', '.']) {
       const stamp = `2026-11-28${separator}11:59:59.123456789-00:00:01.0000029`
       assertDashboardTie(stamp, exact)

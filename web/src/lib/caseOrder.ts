@@ -58,7 +58,7 @@ const SIGNED_ZONE_COMMENTS = new RegExp(
 )
 const OFFSET = String.raw`[+-](?:${CLOCK}|\d{2}:\d)(?:[.,]\d+)?`
 const ZONED_SLASH_CLOCK_PREFIX = new RegExp(
-  String.raw`^(\d{4})/(\d{1,2})/(\d{1,2})(?:${WHITESPACE}*[/Tt]${WHITESPACE}*|${WHITESPACE}+)` +
+  String.raw`^(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:${WHITESPACE}*[/Tt]${WHITESPACE}*|${WHITESPACE}+)` +
   String.raw`(?=${CLOCK}(?:[.,]\d+)?${WHITESPACE}*${OFFSET}(?:${ZONE_LABEL})?$)`, 'su',
 )
 // A comment beside a colon is whitespace in the marked string, same as the named-offset scanner.
@@ -109,7 +109,7 @@ const STORED_TIMESTAMP = new RegExp(
   'su',
 )
 const ZONELESS_TIMESTAMP = new RegExp(String.raw`^(${CALENDAR_DAY})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$`)
-const SUB_MILLISECOND_DIGITS = new RegExp(String.raw`(?<=(?:[Tt/.]|${WHITESPACE})\d{2}:\d{2}:\d{2}\.\d{3})\d+`, 'u')
+const SUB_MILLISECOND_DIGITS = new RegExp(String.raw`(?<=(?:[Tt/.]|${WHITESPACE})\d{1,2}:\d{2}:\d{2}\.\d{3})\d+`, 'u')
 const DATE_LIMIT_MILLISECONDS = 8_640_000_000_000_000
 const GREGORIAN_CYCLE_MILLISECONDS = 146_097 * 86_400_000
 
@@ -436,10 +436,12 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   // The last explicit GMT/UTC/UT/Z offset outside comments controls the range check.
   if (finalOffset && prefixedOffsetSeconds(finalOffset[2], finalOffset[3], finalOffset[4]) >= 86_400) return null
   date = normalizeCommentsAndZones(date, uncommented, marked, finalOffset)
-  // Route zoned year-first slash dates through the stored parser for compact clocks and early years.
-  date = date.replace(ZONED_SLASH_CLOCK_PREFIX, (_, year: string, month: string, day: string) =>
-    `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}T`,
-  )
+  // Route zoned slash dates through the stored parser for compact clocks and early years.
+  date = date.replace(ZONED_SLASH_CLOCK_PREFIX, (_, calendarDay: string) => {
+    const [first, second, third] = calendarDay.split('/')
+    const [year, month, day] = first.length === 4 ? [first, second, third] : [third, first, second]
+    return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}T`
+  })
 
   // A named zero offset also applies to a date without a clock.
   const namedUtc = NAMED_UTC_SUFFIX.exec(date)
@@ -510,8 +512,7 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   const offsetSeconds = seconds + minuteCarry * 60
   const sign = zoneHour[0]
   // Python treats an offset with zero whole seconds as UTC even with a fraction.
-  // Python truncates offset fractions to microseconds.
-  const signedOffsetFraction = offsetFraction && totalSeconds !== 0 ? `${sign}${offsetFraction.slice(0, 6)}` : undefined
+  const signedOffsetFraction = offsetFraction && totalSeconds !== 0 ? `${sign}${offsetFraction}` : undefined
   return [`${iso}${zoneHour}:${normalizedMinute}`, sign === '-' ? -offsetSeconds : offsetSeconds, signedOffsetFraction]
 }
 

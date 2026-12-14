@@ -62,7 +62,7 @@ with TemporaryDirectory() as directory:
 
 test('slash-separated clocks retain seven digits through fractional offset conversion', () =>
   inTimeZone('America/St_Johns', async () => {
-    const key = '2026-11-28T12:00:00.1234587'
+    const key = '2026-11-28T12:00:00.1234596'
     const utc = { id: '9', created_at: `${key}Z` }
     for (const separator of ['_', '/']) {
       const row = { id: '10', created_at: `2026-11-28${separator}11:59:59.1234567-00:00:01.0000029` }

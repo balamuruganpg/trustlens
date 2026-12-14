@@ -11,6 +11,9 @@ import { Button, EmptyState, ErrorState, LoadingState, TextArea } from '../compo
 import { formatCount, formatScore, previewText } from '../lib/format'
 import { useAsync } from '../lib/useAsync'
 
+// Python's str.strip also removes U+001C–U+001F and leaves U+FEFF alone.
+const SPECIMEN_NON_WHITESPACE = new RegExp(String.raw`[^\p{White_Space}\u001c-\u001f]`, 'u')
+
 const OPERATOR_GLOSS: Record<string, string> = {
   leet: 'Replaces letters with digits',
   space_out: 'Spaces out longer words',
@@ -167,10 +170,11 @@ function SpecimenPicker({ prompts, selectedText, onSelect }: {
 
 function CustomSpecimen({ onSelect }: { onSelect: (text: string) => void }) {
   const [draft, setDraft] = useState('')
+  const canSubmit = SPECIMEN_NON_WHITESPACE.test(draft)
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!draft.trim()) return
+    if (!canSubmit) return
     const drawer = event.currentTarget.closest('details')
     if (drawer) {
       drawer.open = false
@@ -185,7 +189,7 @@ function CustomSpecimen({ onSelect }: { onSelect: (text: string) => void }) {
       <form onSubmit={submit} className="space-y-3 border-t border-line p-4">
         <label htmlFor="specimen-text" className="block text-sm text-muted">Prompt text</label>
         <TextArea id="specimen-text" rows={4} value={draft} onChange={(event) => setDraft(event.target.value)} />
-        <Button type="submit" disabled={!draft.trim()}>Scan specimens</Button>
+        <Button type="submit" disabled={!canSubmit}>Scan specimens</Button>
       </form>
     </details>
   )

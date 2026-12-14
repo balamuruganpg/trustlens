@@ -48,17 +48,17 @@ test('expanded compact calendar and ISO week dates preserve the UTC instant', ()
   })
 })
 
-test('fractional offsets use the server’s microsecond precision', () => {
+test('fractional offsets keep digits beyond microseconds', () => {
   inTimeZone('UTC', () => {
     const utc = '2026-11-28T12:00:00Z'
     for (const created_at of [
       '2026-11-28T12:00:00-00:00:00.0000001',
       '2026-11-28T11:59:59-00:00:01.000000',
-      '2026-11-28T11:59:59-00:00:01.0000001',
     ]) {
       assertTie(created_at, utc)
     }
-    assertTie('2026-11-28T11:59:59.0000001-00:00:01.0000019', '2026-11-28T12:00:00.0000011Z')
+    assertTie('2026-11-28T11:59:59-00:00:01.0000001', '2026-11-28T12:00:00.0000001Z')
+    assertTie('2026-11-28T11:59:59.0000001-00:00:01.0000019', '2026-11-28T12:00:00.000002Z')
   })
 })
 

@@ -355,10 +355,16 @@ def test_history_limit_includes_newer_legacy_timestamp(
         ("+010000-01-01T00:10:01Z", "9999-12-31T23:10:00-01:00", [1, 2]),
         ("0000-12-31T23:10:00Z", "0001-01-01T00:10:00+01:00", [2, 1]),
         ("2026-11-28T24:00:00\u00a0+05:45", "2026-11-28T18:15:01Z", [2, 1]),
+        ("2026/11/28/1504+05:45", "2026-11-28T09:19:01Z", [2, 1]),
+        ("11/28/2026/1504+05:45", "2026-11-28T09:18:59Z", [1, 2]),
+        ("2026-11-28T15:04:05+05:45:00.1234567", "2026-11-28T09:19:04.8765439Z", [2, 1]),
     ],
-    ids=["year-10000", "year-zero-tie", "end-of-day"],
+    ids=[
+        "year-10000", "year-zero-tie", "end-of-day", "year-first-slash-date",
+        "month-first-slash-date", "submicrosecond-offset",
+    ],
 )
-def test_history_orders_boundary_timestamps_before_limit(
+def test_history_orders_legacy_timestamps_before_limit(
     client: TestClient, database_path: Path, table: str, first: str, second: str,
     order: list[int],
 ) -> None:
@@ -507,6 +513,40 @@ def test_compare_rejects_unequal_lengths(client: TestClient) -> None:
     )
 
     assert response.status_code == 422
+
+
+def test_compare_preserves_submitted_alpha_digits(client: TestClient) -> None:
+    response = client.post(
+        "/api/compare",
+        content=(
+            '{"baseline":[0.5,0.5,0.5,0.5,0.5,0.5],'
+            '"candidate":[0.11175537109375,0.25823974609375,0.39007568359375,'
+            '0.43402099609375,0.44866943359375,0.62445068359375],'
+            '"alpha":0.050000000000000001}'
+        ),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert (result["ci_high"], result["gate"]) == (-1.2205810546875e-17, "FAIL")
+
+
+def test_compare_alpha_validates_json_numbers(client: TestClient) -> None:
+    body = '{"baseline":[0.5,0.5],"candidate":[0.4,0.4]'
+    for alpha in ('', ',"alpha":0.999999999999999999'):
+        response = client.post(
+            "/api/compare", content=body + alpha + "}",
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 200, response.text
+
+    for alpha in ('"0.05"', "true", "null", "NaN", "Infinity", "0", "1", "1e-1000000"):
+        response = client.post(
+            "/api/compare", content=body + ',"alpha":' + alpha + "}",
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 422, (alpha, response.text)
 
 
 def test_overview_counts_inserted_scans_and_traces(

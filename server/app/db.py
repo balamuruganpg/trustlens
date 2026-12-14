@@ -8,6 +8,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_FLOOR, Context, Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,13 +21,19 @@ BUSY_TIMEOUT_SECONDS = 5.0
 BUSY_TIMEOUT_MS = int(BUSY_TIMEOUT_SECONDS * 1000)
 CASE_KIND = "case"
 CLAUSE_KIND = "clause"
-_NUMERIC_OFFSET = r"[+-]\d{2}(?::?\d{2}){0,2}(?:[.,]\d+)?"
+_CLOCK = r"\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?"
+_WHOLE_NUMERIC_OFFSET = r"[+-]\d{2}(?::?\d{2}){0,2}"
+_NUMERIC_OFFSET = rf"{_WHOLE_NUMERIC_OFFSET}(?:[.,]\d+)?"
 _OFFSET_WHITESPACE = r"[\s\ufeff]*"
-_OFFSET_SUFFIX = re.compile(rf"{_OFFSET_WHITESPACE}({_NUMERIC_OFFSET})")
+_OFFSET_SUFFIX = re.compile(rf"{_OFFSET_WHITESPACE}({_WHOLE_NUMERIC_OFFSET})(?:[.,](\d+))?")
+_ZONED_SLASH_CLOCK_PREFIX = re.compile(
+    r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:\s*[/Tt]\s*|\s+)"
+    rf"(?={_CLOCK}(?:[.,]\d+)?{_OFFSET_WHITESPACE}{_NUMERIC_OFFSET}$)"
+)
 _TIMESTAMP_CLOCK = re.compile(
     r"(\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?))"
     # Only ASCII digits are ambiguous after an extended week weekday.
-    r"(?:\s+|[^0-9]|(?<!-W\d{2}-[1-7])[0-9])(\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?)"
+    rf"(?:\s+|[^0-9]|(?<!-W\d{{2}}-[1-7])[0-9])({_CLOCK})"
     rf"(?:[.,](\d+)|(?=[Zz]?$|{_OFFSET_WHITESPACE}{_NUMERIC_OFFSET}$))"
 )
 
@@ -54,9 +61,22 @@ def _translate(exc: sqlite3.OperationalError) -> Exception:
     return DatabaseFailure("Database error")
 
 
+def _subtract_offset_fraction(clock: str, offset: str, sign: str) -> tuple[int, str]:
+    context = Context(prec=max(len(clock), len(offset)) + 1)
+    adjusted = context.subtract(Decimal(f"0.{clock}"), Decimal(f"{sign}0.{offset}"))
+    carry = int(adjusted.to_integral_value(rounding=ROUND_FLOOR))
+    remainder = format(context.subtract(adjusted, carry), "f").partition(".")[2]
+    return carry, remainder.rstrip("0")
+
+
 def _history_timestamp(value: str) -> str:
     """Sort stored timestamps by UTC instant, retaining all fractional digits."""
     text = value.strip()
+    if slash_day := _ZONED_SLASH_CLOCK_PREFIX.match(text):
+        first, second, third = slash_day[1].split("/")
+        year, month, day = (first, second, third) if len(first) == 4 else (third, first, second)
+        text = f"{year}-{month.zfill(2)}-{day.zfill(2)}T{text[slash_day.end():]}"
+
     # Shifting by a Gregorian cycle preserves the calendar while giving datetime
     # room to parse years 0 and 10000 and apply offsets across their boundaries.
     year_shift = 0
@@ -68,6 +88,8 @@ def _history_timestamp(value: str) -> str:
         year_shift = 400
 
     fraction = ""
+    offset_fraction = None
+    offset_sign = ""
     end_of_day = False
     if match := _TIMESTAMP_CLOCK.match(text):
         day, clock, digits = match.groups()
@@ -79,8 +101,10 @@ def _history_timestamp(value: str) -> str:
             end_of_day = True
         suffix = text[match.end() :]
         numeric_offset = _OFFSET_SUFFIX.fullmatch(suffix)
+        if numeric_offset:
+            suffix, offset_fraction = numeric_offset.groups()
+            offset_sign = suffix[0]
         if digits is not None or end_of_day or numeric_offset:
-            suffix = numeric_offset[1] if numeric_offset else suffix
             text = f"{day}T{clock}{suffix}"
     if text.endswith("z"):
         text = text[:-1] + "Z"
@@ -94,13 +118,12 @@ def _history_timestamp(value: str) -> str:
         timestamp = timestamp.replace(year=timestamp.year + shift)
         year_shift -= shift
     if offset := timestamp.utcoffset():
-        timestamp = timestamp.replace(tzinfo=None)
-        # Apply the offset to the clock's microseconds and keep any finer digits.
-        if offset.microseconds and fraction:
-            timestamp = timestamp.replace(microsecond=int(fraction[:6].ljust(6, "0")))
-        timestamp -= offset
-        if offset.microseconds:
-            fraction = f"{timestamp.microsecond:06d}{fraction[6:]}".rstrip("0")
+        timestamp = timestamp.replace(tzinfo=None) - offset
+        # datetime applies the whole-second offset. Carry or borrow a second
+        # separately when subtracting its fractional digits.
+        if offset_fraction:
+            carry, fraction = _subtract_offset_fraction(fraction, offset_fraction, offset_sign)
+            timestamp += timedelta(seconds=carry)
     if end_of_day:
         timestamp += timedelta(days=1)
     day = timestamp.date().isoformat()

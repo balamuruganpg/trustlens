@@ -60,7 +60,7 @@ with TemporaryDirectory() as directory:
 
 test('History keeps fine clock fractions after an underscore and in compact clocks', () =>
   inTimeZone('America/St_Johns', async () => {
-    const key = '2026-11-28T12:00:00.1234587'
+    const key = '2026-11-28T12:00:00.1234596'
     const utc = { id: '9', created_at: `${key}Z` }
     for (const clock of ['T11:59:59', '_11:59:59', 'T115959', '\t115959', '\u00a011:59:59']) {
       const row = { id: '10', created_at: `2026-11-28${clock}.1234567-00:00:01.0000029` }

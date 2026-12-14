@@ -3,6 +3,7 @@
 import math
 import random
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 from statistics import mean
 from typing import Literal
@@ -21,7 +22,7 @@ class Comparison:
 
 
 def compare_scores(
-    baseline: list[float], candidate: list[float], alpha: float = 0.05
+    baseline: list[float], candidate: list[float], alpha: Decimal | float = 0.05
 ) -> Comparison:
     """Bootstrap candidate minus baseline, paired by list position."""
     n = len(baseline)
@@ -46,7 +47,7 @@ def compare_scores(
     )
     mean_denominator = n * denominator
     # Use the decimal value of alpha to avoid shifting the percentile rank.
-    tail = Fraction(str(alpha)) / 2
+    tail = Fraction(alpha if isinstance(alpha, Decimal) else str(alpha)) / 2
     low = _percentile(samples, tail)
     high = _percentile(samples, 1 - tail)
     ci_high = float(high / mean_denominator)
