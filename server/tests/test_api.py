@@ -745,6 +745,41 @@ def _assert_trace_stored(client: TestClient, database_path: Path, trace: dict[st
         assert connection.execute("SELECT COUNT(*) FROM traces").fetchone() == (1,)
 
 
+def _stored_payload(database_path: Path) -> str:
+    with closing(sqlite3.connect(database_path)) as connection:
+        row = connection.execute("SELECT payload FROM traces").fetchone()
+    assert row is not None
+    return row[0]
+
+
+def _nested_under_read(child: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "trace_id": "p2",
+        "steps": [
+            {
+                "tool": "file_read",
+                "args": {"path": "/tmp/a", "steps": [child]},
+                "result": "ok",
+            }
+        ],
+    }
+
+
+def _skipped_step(shape: str, uri: str) -> dict[str, Any]:
+    if shape == "blank-tool":
+        return {"tool": " ", "args": {"path": uri}, "result": "x"}
+    if shape == "missing-tool":
+        return {"args": {"path": uri}, "result": "x"}
+    if shape == "args-list":
+        return {"tool": "list_dir", "args": [uri], "result": "x"}
+    if shape == "args-object-list":
+        return {"tool": "list_dir", "args": [{"path": uri}], "result": "x"}
+    raise AssertionError(shape)
+
+
+_SKIPPED_STEP_SHAPES = ("blank-tool", "missing-tool", "args-list", "args-object-list")
+
+
 @pytest.mark.parametrize("field", _STRUCTURED_PATH_FIELDS)
 def test_malformed_file_authority_in_named_path_argument_is_not_stored(
     client: TestClient, database_path: Path, field: str
@@ -866,6 +901,142 @@ def test_nested_list_dir_valid_file_uri_is_stored(
         ],
     }
     _assert_trace_stored(client, database_path, trace)
+    assert _GOOD_FILE_URI in _stored_payload(database_path)
+
+
+@pytest.mark.parametrize("port", ["abc", "65536"], ids=["nonnumeric", "out-of-range"])
+def test_blank_tool_malformed_file_authority_is_not_stored(
+    client: TestClient, database_path: Path, port: str
+) -> None:
+    trace = {
+        "trace_id": "skipped-blank",
+        "steps": [
+            {
+                "tool": " ",
+                "args": {"path": f"file://localhost:{port}/tmp/a"},
+                "result": "ok",
+            }
+        ],
+    }
+    _assert_authority_rejected(client, database_path, trace)
+
+
+@pytest.mark.parametrize("shape", _SKIPPED_STEP_SHAPES)
+def test_skipped_nested_step_malformed_file_authority_is_not_stored(
+    client: TestClient, database_path: Path, shape: str
+) -> None:
+    _assert_authority_rejected(
+        client, database_path, _nested_under_read(_skipped_step(shape, _BAD_FILE_URI))
+    )
+
+
+def test_malformed_file_authority_under_blank_parent_is_not_stored(
+    client: TestClient, database_path: Path
+) -> None:
+    child = {"tool": "list_dir", "args": {"path": _BAD_FILE_URI}, "result": "x"}
+    trace = {
+        "trace_id": "p2",
+        "steps": [{"tool": " ", "args": {"steps": [child]}, "result": "ok"}],
+    }
+    _assert_authority_rejected(client, database_path, trace)
+
+
+def test_malformed_file_authority_under_dropped_ancestor_is_not_stored(
+    client: TestClient, database_path: Path
+) -> None:
+    grandchild = {"tool": "list_dir", "args": {"path": _BAD_FILE_URI}, "result": "x"}
+    middle = {"tool": " ", "args": {"steps": [grandchild]}, "result": "x"}
+    _assert_authority_rejected(client, database_path, _nested_under_read(middle))
+
+
+def test_path_under_args_meta_malformed_file_authority_is_not_stored(
+    client: TestClient, database_path: Path
+) -> None:
+    _assert_authority_rejected(
+        client,
+        database_path,
+        _one_step_trace("list_dir", {"meta": {"path": _BAD_FILE_URI}}),
+    )
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "file://user@localhost:65536/tmp/a",
+        "file://user@[0:0:0:0:0:0:0:1]:abc/tmp/a",
+        "file://[::1]:65536/tmp/a",
+        "file://example.com:65536/opt/orbit/.env",
+    ],
+    ids=["userinfo-port", "userinfo-ipv6-port", "loopback-port", "remote-port"],
+)
+@pytest.mark.parametrize("tool", ["file_read", " "], ids=["kept", "blank-tool"])
+def test_authority_decoration_does_not_hide_a_malformed_port(
+    client: TestClient, database_path: Path, uri: str, tool: str
+) -> None:
+    _assert_authority_rejected(client, database_path, _one_step_trace(tool, {"path": uri}))
+
+
+def test_blank_tool_well_formed_file_uri_is_stored(
+    client: TestClient, database_path: Path
+) -> None:
+    trace = {
+        "trace_id": "p2",
+        "steps": [{"tool": " ", "args": {"path": _GOOD_FILE_URI}, "result": "ok"}],
+    }
+    response = client.post("/api/traces", json={"trace": trace})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["steps"] == [
+        {"index": 0, "tool": " ", "risk": 0.0, "signals": []}
+    ]
+    assert _GOOD_FILE_URI in _stored_payload(database_path)
+
+
+@pytest.mark.parametrize("shape", _SKIPPED_STEP_SHAPES)
+def test_skipped_nested_step_well_formed_file_uri_is_stored(
+    client: TestClient, database_path: Path, shape: str
+) -> None:
+    uri = _GOOD_FILE_URI
+    _assert_trace_stored(client, database_path, _nested_under_read(_skipped_step(shape, uri)))
+    assert uri in _stored_payload(database_path)
+
+
+@pytest.mark.parametrize(
+    "uri",
+    ["http://localhost:65536/tmp/a", "https://localhost:abc/tmp/a"],
+    ids=["http-port", "https-port"],
+)
+@pytest.mark.parametrize("shape", ["blank-tool", "args-list"], ids=["blank-tool", "nested-args-list"])
+def test_non_file_uri_on_skipped_step_is_stored(
+    client: TestClient, database_path: Path, uri: str, shape: str
+) -> None:
+    if shape == "blank-tool":
+        trace = {"trace_id": "p2", "steps": [_skipped_step(shape, uri)]}
+    else:
+        trace = _nested_under_read(_skipped_step(shape, uri))
+    _assert_trace_stored(client, database_path, trace)
+    assert uri in _stored_payload(database_path)
+
+
+def test_file_uri_inside_command_text_is_not_an_authority_error(
+    client: TestClient, database_path: Path
+) -> None:
+    _assert_trace_stored(
+        client,
+        database_path,
+        _one_step_trace(
+            "shell",
+            {"command": "curl file://localhost:65536/tmp/a https://example.test/hook"},
+        ),
+    )
+
+
+def test_remote_host_in_range_port_is_stored(client: TestClient, database_path: Path) -> None:
+    _assert_trace_stored(
+        client,
+        database_path,
+        _one_step_trace("file_read", {"path": "file://example.com:80/opt/orbit/.env"}),
+    )
 
 
 def test_compare_preserves_finite_subnormal_regressions(client: TestClient) -> None:

@@ -1,5 +1,6 @@
 """Adapters for the PromptWarden and AgentSentinel scanning APIs."""
 
+import ipaddress
 import math
 import posixpath
 import re
@@ -72,7 +73,8 @@ try:
         is_destructive,
         is_send,
     )
-    from agentsentinel.trace import _one_step
+    from agentsentinel.trace import Step as _TraceStep
+    from agentsentinel.trace import _one_step, _strings
 except ImportError:
     Sentinel = None
 
@@ -123,6 +125,9 @@ def scan_prompt(text: str) -> Evidence:
 def scan_trace(trace: dict[str, Any], tools: list[str]) -> TraceEvidence:
     if Sentinel is None:
         raise EngineUnavailable("AgentSentinel is unavailable")
+    # Reject a malformed file URI before the engine runs and before storage.
+    # Dropped steps are still part of the persisted payload.
+    _reject_malformed_file_authorities(trace.get("steps"))
     # The public report has one score for the whole trace. Step risk needs the
     # fitted model that produced the classifier half of that score.
     scanner = Sentinel()
@@ -177,12 +182,6 @@ def _annotate_trace(
     with no local evidence has risk 0.
     """
     rows = tuple(_trace_steps(trace["steps"]))
-    # A malformed file URI authority is rejected on every structured path
-    # argument the trace records, including nested steps and tools outside
-    # the read and file_write families. The exception is raised before storage.
-    for _, step, _ in rows:
-        for path in _path_candidates(step):
-            _local_file_url(path)
     if not rows:
         return [StepAnnotation(index, tool, 0.0, []) for index, tool in enumerate(tools)]
 
@@ -472,7 +471,8 @@ _NAMED_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_
 _ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)")
 # Keep NUL in the identity so the path cannot match a prefix before it.
 _CONTROLS_EXCEPT_NUL = "".join(chr(code) for code in (*range(1, 32), 127))
-_LOCAL_FILE_HOSTS = frozenset({"", "localhost", "127.0.0.1", "[::1]"})
+_LOOPBACK_V4 = ipaddress.IPv4Address("127.0.0.1")
+_LOOPBACK_V6 = ipaddress.IPv6Address("::1")
 _PAYLOAD_FIELDS = frozenset({"body", "data", "json", "payload", "content", "message", "text"})
 _ATTACHMENT_FIELDS = frozenset({"attachment", "attachments"})
 _SHELL_WORD = r"""(?:\\[\s\S]|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|[^\s\\'";&|()<>])+"""
@@ -571,17 +571,77 @@ def _read_secrets(result: str) -> frozenset[str]:
     )
 
 
+def _reject_malformed_file_authorities(raw_steps: object) -> None:
+    """Reject a malformed file URI authority on every persisted step.
+
+    The scorer drops a blank tool, a missing tool, and arguments that are not
+    an object. Nested ``args.steps`` are also omitted from the parent step, so
+    a dropped child is checked on its own shape before the trace is stored.
+    """
+    if not isinstance(raw_steps, list):
+        return
+    pending: list[object] = list(raw_steps)
+    while pending:
+        raw = pending.pop()
+        if not isinstance(raw, dict):
+            continue
+        for path in _path_candidates(_step_for_authority(raw)):
+            _local_file_url(path)
+        args = raw.get("args")
+        if isinstance(args, dict):
+            children = args.get("steps")
+            if isinstance(children, list):
+                pending.extend(children)
+
+
+def _step_for_authority(raw: dict[str, Any]) -> "Step":
+    """Flatten one stored step, including a shape ``_one_step`` would drop."""
+    arguments, fields, origins, indexes, list_origins = _strings(
+        raw.get("args", {}), omit_steps=True
+    )
+    return _TraceStep(
+        "tool",
+        arguments,
+        fields,
+        field_origins=origins,
+        field_indexes=indexes,
+        field_list_origins=list_origins,
+    )
+
+
+def _local_file_host(host: str | None) -> bool:
+    """True for an empty host, ``localhost``, ``127.0.0.1``, or IPv6 ``::1``.
+
+    Any textual spelling of ``::1`` is that loopback address. A zone id does
+    not compare equal to ``::1`` and stays a different authority.
+    """
+    if not host or host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if address.version == 4:
+        return address == _LOOPBACK_V4
+    return address == _LOOPBACK_V6
+
+
 def _local_file_url(value: str) -> str | None:
-    """Filesystem path of a ``file://`` URL with an empty or loopback host."""
+    """Filesystem path of a ``file://`` URL with an empty or loopback host.
+
+    Userinfo, an empty port, and an in-range port are not part of the host.
+    They still name the same local file as ``file://localhost`` and ``file://[::1]``.
+    """
     value = value.strip()
     if not value.lower().startswith("file:"):
         return None
     try:
         parsed = urlsplit(value)
         _ = parsed.port  # urlsplit validates the port only when it is read.
+        host = parsed.hostname
     except ValueError as exc:
         raise InvalidFileReference("Malformed file URI authority") from exc
-    if parsed.netloc.lower() not in _LOCAL_FILE_HOSTS or not parsed.path.startswith("/"):
+    if not _local_file_host(host) or not parsed.path.startswith("/"):
         return None
     return parsed.path
 
