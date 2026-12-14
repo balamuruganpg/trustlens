@@ -199,6 +199,13 @@ function monthNameToIso(day: string): string | null {
   return `${match[3]}-${month}-${String(dayOfMonth).padStart(2, '0')}`
 }
 
+// The offset fraction is kept only when a comment sits immediately before its decimal point.
+// A comment-free fraction stays on the native path, which drops those digits.
+function unprefixedOffsetFractionFollowsComment(suffix: string): boolean {
+  const offset = UNPREFIXED_OFFSET_SUFFIX.exec(suffix.replace(EDGE_WHITESPACE, ''))?.[2]
+  return Boolean(offset && /\(+[.]/.test(offset))
+}
+
 // Month-name Date.parse drops a comma fraction. A comment glued to that comma is not an
 // offset comment: counting it would keep the fraction and leave the comment-free spelling.
 function commentImmediatelyBeforeComma(value: string): boolean {
@@ -237,11 +244,14 @@ function normalizeCommentsAndZones(
     : ''
   const dayComment = date.slice(0, day.length) !== day
   const fractionComment = date.slice(fractionStart, fractionStart + splitFraction.length) !== splitFraction
-  if (!isoClock && !monthNameClock && !fractionComment && !dayComment) return date
   const fraction = fractionComment ? withoutDigitGaps(splitFraction).replace(ALL_WHITESPACE, '') : contiguousFraction
   const clockEnd = fractionStart + (fractionComment ? splitFraction.length : contiguousFraction.length)
   const clockComment = dayComment || fractionComment || date.slice(day.length, clockStart) !== separator
-  if (!plainClock && !monthNameClock && !clockComment) return date
+  // Slash dates keep an offset fraction when a comment sits immediately before its decimal point.
+  const legacySlashOffsetFraction = !isoClock && !monthNameClock && day.includes('/') &&
+    unprefixedOffsetFractionFollowsComment(marked.slice(clockEnd))
+  if (!isoClock && !monthNameClock && !fractionComment && !dayComment && !legacySlashOffsetFraction) return date
+  if (!plainClock && !monthNameClock && !clockComment && !legacySlashOffsetFraction) return date
   const clockSuffix = date.slice(clockEnd)
   const maskedSuffix = uncommented.slice(clockEnd)
   const uncommentedSuffix = maskedSuffix.replace(EDGE_WHITESPACE, '')
@@ -274,7 +284,7 @@ function normalizeCommentsAndZones(
     recoverCalendar = true
   }
 
-  let recoveredCommentedNamed = false
+  let recoveredCommentedNamed = legacySlashOffsetFraction
   let monthNameOffsetNeedsIso = false
   if (finalOffset && finalOffset.index >= clockEnd) {
     const beforeOffset = marked.slice(clockEnd, finalOffset.index)
@@ -321,6 +331,15 @@ function normalizeCommentsAndZones(
       }
     }
   }
+  // An unprefixed offset fraction after a comment is not a native month-name offset.
+  // The stored parser keeps those digits, including on a one-digit hour.
+  if (
+    monthNameClock && monthNameToIso(normalizedDay) &&
+    unprefixedOffsetFractionFollowsComment(marked.slice(clockEnd))
+  ) {
+    recoveredCommentedNamed = true
+    monthNameOffsetNeedsIso = true
+  }
   // Repair comments that split a month-name clock's fraction or interfere with its zone.
   if (
     monthNameClock && !fractionComment && !commentedNativeZone && !recoveredCommentedNamed &&
@@ -338,8 +357,9 @@ function normalizeCommentsAndZones(
   ) return date
 
   const clockBody = `${date.slice(clockStart, fractionStart)}${fraction}`
+  // Stored clocks require a two-digit hour. Native month-name parsing allows one.
   const normalizedClock = isoDay
-    ? `${isoDay} ${clockBody}`
+    ? `${isoDay} ${clockBody.replace(/^(\d):/, '0$1:')}`
     : clockComment
       ? `${calendarDay}${normalizedSeparator}${clockBody}`
       : dayAndClock

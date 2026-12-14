@@ -358,10 +358,13 @@ def test_history_limit_includes_newer_legacy_timestamp(
         ("2026/11/28/1504+05:45", "2026-11-28T09:19:01Z", [2, 1]),
         ("11/28/2026/1504+05:45", "2026-11-28T09:18:59Z", [1, 2]),
         ("2026-11-28T15:04:05+05:45:00.1234567", "2026-11-28T09:19:04.8765439Z", [2, 1]),
+        ("2026/11/28/150405+05:45.1234567", "2026-11-28T09:19:04.8765439Z", [2, 1]),
+        ("11/28/2026/150405+05:45:00.1234567", "2026-11-28T09:19:04.8765439Z", [2, 1]),
     ],
     ids=[
         "year-10000", "year-zero-tie", "end-of-day", "year-first-slash-date",
         "month-first-slash-date", "submicrosecond-offset",
+        "year-first-slash-offset-fraction", "month-first-slash-offset-seconds-fraction",
     ],
 )
 def test_history_orders_legacy_timestamps_before_limit(
