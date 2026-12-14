@@ -57,10 +57,14 @@ test('expanded years accept tabs, T and t, short offsets, and whitespace before 
   }
 })
 
-test('offsets with zero whole seconds tie with UTC regardless of their fraction', () => {
-  for (const suffix of ['+00.1', '-0000,000001', '+00:00.000001', '-00:00:00.001']) {
+test('offsets with zero whole seconds and no seconds field tie with UTC', () => {
+  for (const suffix of ['+00.1', '-0000,000001', '+00:00.000001']) {
     assertOrder(`2026-11-28T12:00:00${suffix}`, '2026-11-28T12:00:00Z', 1)
   }
+})
+
+test('an explicit zero seconds field keeps its offset fraction', () => {
+  assertOrder('2026-11-28T12:00:00-00:00:00.001', '2026-11-28T12:00:00.001Z', 1)
 })
 
 test('offset seconds and fractions can bring a timestamp back within either Date limit', () => {

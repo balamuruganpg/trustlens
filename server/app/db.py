@@ -69,6 +69,18 @@ def _subtract_offset_fraction(clock: str, offset: str, sign: str) -> tuple[int, 
     return carry, remainder.rstrip("0")
 
 
+def _offset_specifies_seconds(offset: str) -> bool:
+    """True when the offset spells hour, minute, and second fields.
+
+    ``+00:00:00.9`` and ``+000000.9`` name a zero second. ``+00.9`` and
+    ``+00:00.9`` do not, and those fractions stay unused.
+    """
+    body = offset[1:]
+    if body.count(":") >= 2:
+        return True
+    return ":" not in body and body.isdigit() and len(body) == 6
+
+
 def _history_timestamp(value: str) -> str:
     """Sort stored timestamps by UTC instant, retaining all fractional digits."""
     text = value.strip()
@@ -90,6 +102,7 @@ def _history_timestamp(value: str) -> str:
     fraction = ""
     offset_fraction = None
     offset_sign = ""
+    whole_offset = ""
     end_of_day = False
     if match := _TIMESTAMP_CLOCK.match(text):
         day, clock, digits = match.groups()
@@ -103,6 +116,7 @@ def _history_timestamp(value: str) -> str:
         numeric_offset = _OFFSET_SUFFIX.fullmatch(suffix)
         if numeric_offset:
             suffix, offset_fraction = numeric_offset.groups()
+            whole_offset = suffix
             offset_sign = suffix[0]
         if digits is not None or end_of_day or numeric_offset:
             text = f"{day}T{clock}{suffix}"
@@ -117,13 +131,17 @@ def _history_timestamp(value: str) -> str:
         shift = 400 if timestamp.year == 1 else -400
         timestamp = timestamp.replace(year=timestamp.year + shift)
         year_shift -= shift
-    if offset := timestamp.utcoffset():
+    # datetime.fromisoformat drops a fractional offset whose whole seconds are
+    # zero, and timedelta(0) is falsy. Keep those digits when the offset
+    # actually spells a seconds field, including +00:00:00.9.
+    offset = timestamp.utcoffset()
+    if offset:
         timestamp = timestamp.replace(tzinfo=None) - offset
-        # datetime applies the whole-second offset. Carry or borrow a second
-        # separately when subtracting its fractional digits.
-        if offset_fraction:
-            carry, fraction = _subtract_offset_fraction(fraction, offset_fraction, offset_sign)
-            timestamp += timedelta(seconds=carry)
+    elif timestamp.tzinfo is not None:
+        timestamp = timestamp.replace(tzinfo=None)
+    if offset_fraction and (offset or _offset_specifies_seconds(whole_offset)):
+        carry, fraction = _subtract_offset_fraction(fraction, offset_fraction, offset_sign)
+        timestamp += timedelta(seconds=carry)
     if end_of_day:
         timestamp += timedelta(days=1)
     day = timestamp.date().isoformat()

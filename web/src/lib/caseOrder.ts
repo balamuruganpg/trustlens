@@ -199,11 +199,17 @@ function monthNameToIso(day: string): string | null {
   return `${match[3]}-${month}-${String(dayOfMonth).padStart(2, '0')}`
 }
 
-// The offset fraction is kept only when a comment sits immediately before its decimal point.
+// The offset fraction is kept when a comment precedes its decimal point.
 // A comment-free fraction stays on the native path, which drops those digits.
-function unprefixedOffsetFractionFollowsComment(suffix: string): boolean {
-  const offset = UNPREFIXED_OFFSET_SUFFIX.exec(suffix.replace(EDGE_WHITESPACE, ''))?.[2]
-  return Boolean(offset && /\(+[.]/.test(offset))
+// Colon-adjacent comments are spaces in the marked suffix, so the original
+// spelling is what shows the '(' before the fraction (`+05:45:(x)30.25`).
+function unprefixedOffsetFractionFollowsComment(markedSuffix: string, originalSuffix = markedSuffix): boolean {
+  const offset = UNPREFIXED_OFFSET_SUFFIX.exec(markedSuffix.replace(EDGE_WHITESPACE, ''))?.[2]
+  if (!offset || !/[.,]\d/.test(offset)) return false
+  if (/\(+[.]/.test(offset)) return true
+  const original = originalSuffix.replace(EDGE_WHITESPACE, '')
+  const decimalAt = original.search(/[.,]\d/)
+  return decimalAt > 0 && original.slice(0, decimalAt).includes('(')
 }
 
 // Month-name Date.parse drops a comma fraction. A comment glued to that comma is not an
@@ -249,7 +255,7 @@ function normalizeCommentsAndZones(
   const clockComment = dayComment || fractionComment || date.slice(day.length, clockStart) !== separator
   // Slash dates keep an offset fraction when a comment sits immediately before its decimal point.
   const legacySlashOffsetFraction = !isoClock && !monthNameClock && day.includes('/') &&
-    unprefixedOffsetFractionFollowsComment(marked.slice(clockEnd))
+    unprefixedOffsetFractionFollowsComment(marked.slice(clockEnd), date.slice(clockEnd))
   if (!isoClock && !monthNameClock && !fractionComment && !dayComment && !legacySlashOffsetFraction) return date
   if (!plainClock && !monthNameClock && !clockComment && !legacySlashOffsetFraction) return date
   const clockSuffix = date.slice(clockEnd)
@@ -301,10 +307,16 @@ function normalizeCommentsAndZones(
       const afterOffset = uncommented.slice(offsetEnd).replace(EDGE_WHITESPACE, '')
       const commentInOffset = date.slice(finalOffset.index, offsetEnd) !== offset
       const commentAfterOffset = date.slice(offsetEnd) !== uncommented.slice(offsetEnd)
-      // A colon-adjacent comment is not a '(' mark. Month-name clocks still require the mark:
-      // `28 Nov 2026 … GMT+01:30:(x)45` stays the comment-free rejection. A comment glued to a
+      // A colon-adjacent comment is spaces in the marked offset, not a '(' mark.
+      // Month-name clocks still reject that comment when the offset has no fraction:
+      // `28 Nov 2026 … GMT+01:30:(x)45` stays the comment-free rejection. A fraction
+      // after the comment is kept (`GMT+05:45:(x)30.1234567`). A comment glued to a
       // comma fraction is not that mark either: Date.parse already drops the fraction.
-      const namedComment = offset.includes('(') &&
+      const originalOffset = date.slice(finalOffset.index, offsetEnd)
+      const fractionAt = originalOffset.search(/[.,]\d/)
+      const commentBeforeOffsetFraction = fractionAt > 0 &&
+        originalOffset.slice(0, fractionAt).includes('(')
+      const namedComment = (offset.includes('(') || commentBeforeOffsetFraction) &&
         !(monthNameClock && commentImmediatelyBeforeComma(offset))
       const recoverCommentedOffset = supportedOffset && commentInOffset &&
         (earlyCalendar || namedComment || !monthNameClock)
@@ -335,7 +347,7 @@ function normalizeCommentsAndZones(
   // The stored parser keeps those digits, including on a one-digit hour.
   if (
     monthNameClock && monthNameToIso(normalizedDay) &&
-    unprefixedOffsetFractionFollowsComment(marked.slice(clockEnd))
+    unprefixedOffsetFractionFollowsComment(marked.slice(clockEnd), date.slice(clockEnd))
   ) {
     recoveredCommentedNamed = true
     monthNameOffsetNeedsIso = true
@@ -345,6 +357,18 @@ function normalizeCommentsAndZones(
     monthNameClock && !fractionComment && !commentedNativeZone && !recoveredCommentedNamed &&
     (!recoverUnprefixed || withSeconds)
   ) return date
+  // A comment before the clock decimal keeps those digits. Native month-name
+  // parsing rejects an offset that includes seconds, so the stored parser applies it.
+  if (monthNameClock && fractionComment && monthNameToIso(normalizedDay)) {
+    const prefixedHour = finalOffset && finalOffset.index >= clockEnd ? finalOffset[2] : undefined
+    const prefixedMinute = finalOffset && finalOffset.index >= clockEnd ? finalOffset[3] : undefined
+    const prefixedSecond = finalOffset && finalOffset.index >= clockEnd ? finalOffset[4] : undefined
+    const prefixedHasSeconds = prefixedSecond !== undefined || (
+      prefixedMinute === undefined && prefixedHour !== undefined &&
+      withoutDigitGaps(prefixedHour).length === 6
+    )
+    if (withSeconds || prefixedHasSeconds) monthNameOffsetNeedsIso = true
+  }
   const isoDay = monthNameOffsetNeedsIso ? monthNameToIso(normalizedDay) : null
   const calendarDay = isoDay ?? normalizedDay
   if (!clockComment && !isoDay && normalizedSuffix === clockSuffix) return date
@@ -531,8 +555,11 @@ function normalizeTimestamp(date: string): [iso: string, offsetSeconds: number, 
   const normalizedMinute = String(minutes - minuteCarry).padStart(2, '0')
   const offsetSeconds = seconds + minuteCarry * 60
   const sign = zoneHour[0]
-  // Python treats an offset with zero whole seconds as UTC even with a fraction.
-  const signedOffsetFraction = offsetFraction && totalSeconds !== 0 ? `${sign}${offsetFraction}` : undefined
+  // An offset with no seconds field and zero whole seconds still drops its fraction
+  // (`+00.1`, `+00:00.1`). An explicit zero seconds field keeps those digits.
+  const signedOffsetFraction = offsetFraction && (totalSeconds !== 0 || zoneSecond !== undefined)
+    ? `${sign}${offsetFraction}`
+    : undefined
   return [`${iso}${zoneHour}:${normalizedMinute}`, sign === '-' ? -offsetSeconds : offsetSeconds, signedOffsetFraction]
 }
 
