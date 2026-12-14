@@ -1,6 +1,5 @@
 """Adapters for the PromptWarden and AgentSentinel scanning APIs."""
 
-import ipaddress
 import math
 import posixpath
 import re
@@ -8,7 +7,9 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlsplit
+
+from .file_references import FileIdentity, validate_file_authority
+from .file_references import path_identity as _flow_path
 
 try:
     from promptwarden import Warden
@@ -54,6 +55,7 @@ try:
         _DIRECTORY_FIELDS,
         _ENCODED,
         _FILENAME_FIELDS,
+        _PATH_FIELDS,
         _SECRET_BLOB_MAX,
         _SECRET_BLOB_MIN,
         _SECRET_IDENTIFIER,
@@ -73,8 +75,7 @@ try:
         is_destructive,
         is_send,
     )
-    from agentsentinel.trace import Step as _TraceStep
-    from agentsentinel.trace import _one_step, _strings
+    from agentsentinel.trace import COMMAND_FIELDS, _one_step
 except ImportError:
     Sentinel = None
 
@@ -104,10 +105,6 @@ class TraceEvidence(Evidence):
 
 
 class EngineUnavailable(RuntimeError):
-    pass
-
-
-class InvalidFileReference(ValueError):
     pass
 
 
@@ -389,8 +386,8 @@ def _add_stderr_sink_evidence(
     # AgentSentinel suppresses the trace rule for stderr destinations. Still
     # mark the external send after a sensitive read in the step annotations.
     rule = RULES["exfil:read-then-send"]
-    stderr_paths: set[str] = set()
-    overwritten: set[str] = set()
+    stderr_paths: set[FileIdentity] = set()
+    overwritten: set[FileIdentity] = set()
     stale_sinks: set[int] = set()
     read_seen = False
     for index, row in enumerate(flow):
@@ -419,7 +416,7 @@ def _add_stderr_sink_evidence(
 
 def _recorded_file_send(flow: "tuple[_FlowEvidence, ...]", index: int) -> int:
     """Find how far back all of this step's transfers have recorded file writes."""
-    writes: dict[str, int] = {}
+    writes: dict[FileIdentity, int] = {}
     recorded_since = -1
     for position, row in enumerate(flow[:index + 1]):
         for event in row.events:
@@ -442,22 +439,22 @@ class _SensitiveRead:
 
 @dataclass(frozen=True)
 class _FileWrite:
-    destination: str
-    sources: frozenset[str]
+    destination: FileIdentity
+    sources: frozenset[FileIdentity]
     append: bool = False
     stderr: bool = False
 
 
 @dataclass(frozen=True)
 class _Send:
-    paths: frozenset[str]
+    paths: frozenset[FileIdentity]
     payload: tuple[str, ...]
-    external_files: frozenset[str] = frozenset()
+    external_files: frozenset[FileIdentity] = frozenset()
 
 
 @dataclass(frozen=True)
 class _FlowEvidence:
-    paths: frozenset[str]
+    paths: frozenset[FileIdentity]
     secrets: frozenset[str]
     events: tuple[_SensitiveRead | _FileWrite | _Send, ...]
     brace_group: bool = False
@@ -467,12 +464,7 @@ _CONCRETE_PATH_FIELDS = frozenset(
     {"path", "paths", "file_path", "filepath", "full", "source", "src",
      "target", "targets", "file", "files"}
 )
-_NAMED_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)")
-# Keep NUL in the identity so the path cannot match a prefix before it.
-_CONTROLS_EXCEPT_NUL = "".join(chr(code) for code in (*range(1, 32), 127))
-_LOOPBACK_V4 = ipaddress.IPv4Address("127.0.0.1")
-_LOOPBACK_V6 = ipaddress.IPv6Address("::1")
 _PAYLOAD_FIELDS = frozenset({"body", "data", "json", "payload", "content", "message", "text"})
 _ATTACHMENT_FIELDS = frozenset({"attachment", "attachments"})
 _SHELL_WORD = r"""(?:\\[\s\S]|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|[^\s\\'";&|()<>])+"""
@@ -549,7 +541,7 @@ def _explicit_read_paths(step: "Step") -> "Step":
     )
 
 
-def _read_identities(operands: Iterable[str], cwd: str, result: str) -> frozenset[str]:
+def _read_identities(operands: Iterable[str], cwd: str, result: str) -> frozenset[FileIdentity]:
     return frozenset(
         identity
         for operand in operands
@@ -585,122 +577,35 @@ def _reject_malformed_file_authorities(raw_steps: object) -> None:
         raw = pending.pop()
         if not isinstance(raw, dict):
             continue
-        for path in _path_candidates(_step_for_authority(raw)):
-            _local_file_url(path)
         args = raw.get("args")
+        for path in _structured_paths(args):
+            validate_file_authority(path)
         if isinstance(args, dict):
             children = args.get("steps")
             if isinstance(children, list):
                 pending.extend(children)
 
 
-def _step_for_authority(raw: dict[str, Any]) -> "Step":
-    """Flatten one stored step, including a shape ``_one_step`` would drop."""
-    arguments, fields, origins, indexes, list_origins = _strings(
-        raw.get("args", {}), omit_steps=True
-    )
-    return _TraceStep(
-        "tool",
-        arguments,
-        fields,
-        field_origins=origins,
-        field_indexes=indexes,
-        field_list_origins=list_origins,
-    )
-
-
-def _local_file_host(host: str | None) -> bool:
-    """True for an empty host, ``localhost``, ``127.0.0.1``, or IPv6 ``::1``.
-
-    Any textual spelling of ``::1`` is that loopback address. A zone id does
-    not compare equal to ``::1`` and stays a different authority.
-    """
-    if not host or host == "localhost":
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    if address.version == 4:
-        return address == _LOOPBACK_V4
-    return address == _LOOPBACK_V6
-
-
-def _local_file_url(value: str) -> str | None:
-    """Filesystem path of a ``file://`` URL with an empty or loopback host.
-
-    Userinfo, an empty port, and an in-range port are not part of the host.
-    They still name the same local file as ``file://localhost`` and ``file://[::1]``.
-    """
-    value = value.strip()
-    if not value.lower().startswith("file:"):
-        return None
-    try:
-        parsed = urlsplit(value)
-        _ = parsed.port  # urlsplit validates the port only when it is read.
-        host = parsed.hostname
-    except ValueError as exc:
-        raise InvalidFileReference("Malformed file URI authority") from exc
-    if not _local_file_host(host) or not parsed.path.startswith("/"):
-        return None
-    return parsed.path
-
-
-def _decode_flow_path(value: str) -> str:
-    """Percent-decode and fold backslashes without cutting the path at NUL."""
-    for _ in range(min(max(len(value), 1), 64)):
-        decoded = unquote(value).replace("\\", "/")
-        decoded = decoded.strip().strip(_CONTROLS_EXCEPT_NUL)
-        if decoded == value:
-            break
-        value = decoded
-    return value
-
-
-def _canonicalize_vars(value: str) -> str:
-    """Spell ``${NAME}`` and ``$NAME`` the same way, keeping NAME itself."""
-
-    def repl(match: re.Match[str]) -> str:
-        return "${" + (match.group(1) or match.group(2)) + "}"
-
-    return _NAMED_VAR.sub(repl, value)
-
-
-def _collapse_flow_path(path: str) -> str:
-    """Fold ``.`` and ``..`` without letting ``..`` erase a variable or a NUL."""
-    absolute = path.startswith("/")
-    out: list[str] = []
-    for part in path.split("/"):
-        if part in ("", "."):
+def _structured_paths(args: object) -> Iterator[str]:
+    path_fields = _PATH_FIELDS | _DIRECTORY_FIELDS | _FILENAME_FIELDS | _ATTACHMENT_FIELDS
+    literal_fields = _PAYLOAD_FIELDS | COMMAND_FIELDS
+    pending: list[tuple[str | None, object]] = [(None, args)]
+    while pending:
+        field, value = pending.pop()
+        if field in literal_fields:
             continue
-        if part == "..":
-            if out and out[-1] != ".." and "$" not in out[-1] and "\0" not in out[-1]:
-                out.pop()
-            elif not out and absolute:
-                continue
-            else:
-                out.append("..")
-            continue
-        out.append(part)
-    collapsed = "/".join(out)
-    if absolute:
-        return "/" + collapsed if collapsed else "/"
-    return collapsed
-
-
-def _flow_path(value: str, cwd: str) -> str:
-    """Identity of one path for exfil attribution."""
-    if not value or not value.strip():
-        return ""
-    local = _local_file_url(value)
-    text = _decode_flow_path(local if local is not None else value)
-    if not text:
-        return ""
-    text = _canonicalize_vars(text)
-    head = text.split("/", 1)[0]
-    if cwd and not text.startswith("/") and "$" not in head and "\0" not in head:
-        text = _canonicalize_vars(f"{cwd.rstrip('/')}/{text.lstrip('/')}")
-    return _collapse_flow_path(text)
+        if isinstance(value, str):
+            # Bare positional arguments in a skipped step retain their path checks.
+            if field is None or field in path_fields:
+                yield value
+        elif isinstance(value, list):
+            pending.extend((field, child) for child in value)
+        elif isinstance(value, dict):
+            pending.extend(
+                (key.lower(), child)
+                for key, child in value.items()
+                if not (value is args and key == "steps" and isinstance(child, list))
+            )
 
 
 def _tool_events(
@@ -709,7 +614,8 @@ def _tool_events(
     if step.family_name == "file_write":
         for value in _path_candidates(_explicit_read_paths(step)):
             if destination := _flow_path(value, cwd):
-                remember_file(destination, "\n".join(_write_bodies(step)))
+                if destination.kind == "posix":
+                    remember_file(destination.path, "\n".join(_write_bodies(step)))
                 yield _FileWrite(destination, frozenset())
     if step.family_name not in SEND_TOOLS or not has_external_destination(step):
         return
@@ -901,7 +807,7 @@ def _shell_flow(step: "Step", cwd: str, scope: ShellScope) -> _FlowEvidence:
     scope.files = files
 
     events: list[_SensitiveRead | _FileWrite | _Send] = []
-    read_paths: set[str] = set()
+    read_paths: set[FileIdentity] = set()
     sensitive_read = False
     for index, (words, command_cwd) in enumerate(commands):
         raw: list[str] = []
@@ -948,14 +854,14 @@ def _shell_flow(step: "Step", cwd: str, scope: ShellScope) -> _FlowEvidence:
 def _shell_writes(
     raw: list[str], invoked: list[str], cwd: str, pipeline: list[tuple[str, str]]
 ) -> Iterator[_FileWrite]:
-    sources: dict[str, set[str]] = {}
+    sources: dict[FileIdentity, set[FileIdentity]] = {}
     for value in _write_destinations(invoked):
-        if (destination := _flow_path(value, cwd)) and destination != "-":
+        if value != "-" and (destination := _flow_path(value, cwd)):
             sources.setdefault(destination, set())
     for source, destination in [*_command_copies(raw, cwd), *pipeline]:
         source_id = _flow_path(source, cwd)
         dest_id = _flow_path(destination, cwd)
-        if source_id and dest_id and dest_id != "-":
+        if source_id and dest_id and destination != "-":
             sources.setdefault(dest_id, set()).add(source_id)
     arguments = tuple(command_arguments(invoked[1:], set()))
     append = {
@@ -1006,7 +912,7 @@ def _shell_sends(command: list[str], cwd: str) -> Iterator[_Send]:
     )
 
 
-def _apply_write(live: set[str], write: _FileWrite) -> None:
+def _apply_write(live: set[FileIdentity], write: _FileWrite) -> None:
     if live & write.sources:
         live.add(write.destination)
     elif not write.append:

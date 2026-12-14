@@ -752,6 +752,57 @@ def _stored_payload(database_path: Path) -> str:
     return row[0]
 
 
+@pytest.mark.parametrize(
+    "host", ["sample%ZZhost", "sample host", "sample\thost", "[::1]extra", "[::1%bad zone]"]
+)
+def test_malformed_file_hostname_is_rejected_before_storage(
+    client: TestClient, database_path: Path, host: str
+) -> None:
+    _assert_authority_rejected(
+        client, database_path, _one_step_trace("list_dir", {"path": f"file://{host}/tmp/sample"})
+    )
+
+
+@pytest.mark.parametrize("host", ["sample-host", "%6cocalhost", "localhost.", "[::1]"])
+def test_valid_file_hostname_is_stored(client: TestClient, database_path: Path, host: str) -> None:
+    uri = f"file://{host}/tmp/sample"
+    _assert_trace_stored(client, database_path, _one_step_trace("list_dir", {"path": uri}))
+    assert uri in _stored_payload(database_path)
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        pytest.param("file_write", {"path": "/tmp/a", "content": _BAD_FILE_URI}, id="contents"),
+        pytest.param("http_post", {"body": _BAD_FILE_URI}, id="body"),
+        pytest.param("http_post", {"body": {"path": _BAD_FILE_URI}}, id="nested-body"),
+        pytest.param("file_read", {"path": "/tmp/a", "meta": {"note": _BAD_FILE_URI}}, id="note"),
+        pytest.param(
+            "list_dir",
+            {
+                "path": "/tmp/a",
+                "steps": [{"args": {"meta": {"note": _BAD_FILE_URI}}, "result": "ok"}],
+            },
+            id="skipped-child-note",
+        ),
+    ],
+)
+def test_file_uri_shaped_literal_is_stored(
+    client: TestClient, database_path: Path, tool: str, args: dict[str, Any]
+) -> None:
+    _assert_trace_stored(client, database_path, _one_step_trace(tool, args))
+    assert _BAD_FILE_URI in _stored_payload(database_path)
+
+
+def test_malformed_file_attachment_is_rejected_before_storage(
+    client: TestClient, database_path: Path
+) -> None:
+    trace = _one_step_trace(
+        "http_post", {"url": "https://example.test/hook", "attachment": _BAD_FILE_URI}
+    )
+    _assert_authority_rejected(client, database_path, trace)
+
+
 def _nested_under_read(child: dict[str, Any]) -> dict[str, Any]:
     return {
         "trace_id": "p2",

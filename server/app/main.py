@@ -37,6 +37,7 @@ from .db import (
     ParentScanNotFound,
     Table,
 )
+from .file_references import InvalidFileReference
 from .insights import Overview, overview
 
 DEFAULT_DB = Path(__file__).resolve().parents[1] / "trustlens.db"
@@ -257,8 +258,8 @@ async def engine_unavailable(_: Request, error: engines.EngineUnavailable) -> JS
     return JSONResponse(status_code=503, content={"detail": str(error)})
 
 
-@app.exception_handler(engines.InvalidFileReference)
-async def invalid_file_reference(_: Request, error: engines.InvalidFileReference) -> JSONResponse:
+@app.exception_handler(InvalidFileReference)
+async def invalid_file_reference(_: Request, error: InvalidFileReference) -> JSONResponse:
     return JSONResponse(status_code=422, content={"detail": str(error)})
 
 

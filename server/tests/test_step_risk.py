@@ -1067,6 +1067,287 @@ def test_different_local_file_uri_path_does_not_link(client: TestClient) -> None
 
 
 @pytest.mark.parametrize(
+    ("read_path", "upload_path", "same_file"),
+    [
+        pytest.param("file://%6cocalhost/opt/orbit/.env", ENV_PATH, True, id="escaped-localhost"),
+        pytest.param("file://127%2e0%2e0%2e1/opt/orbit/.env", ENV_PATH, True, id="escaped-ipv4"),
+        pytest.param("file://localhost./opt/orbit/.env", ENV_PATH, True, id="qualified-localhost"),
+        pytest.param(
+            "file://localhost%2e/opt/orbit/.env", ENV_PATH, True, id="escaped-localhost-root"
+        ),
+        pytest.param(
+            "HTTP://HOST1.EXAMPLE" + ENV_PATH,
+            "http://host1.example" + ENV_PATH,
+            True,
+            id="http-case",
+        ),
+        pytest.param(
+            "FTP://HOST1.EXAMPLE" + ENV_PATH, "ftp://host1.example" + ENV_PATH, True, id="ftp-case"
+        ),
+        pytest.param(
+            "FILE://HOST1.EXAMPLE" + ENV_PATH,
+            "file://host1.example" + ENV_PATH,
+            True,
+            id="file-case",
+        ),
+        pytest.param(
+            "http://host1.example/opt/%6frbit/.env",
+            "http://host1.example" + ENV_PATH,
+            True,
+            id="http-unreserved",
+        ),
+        pytest.param(
+            "http://host1.example/opt%2forbit/.env",
+            "http://host1.example/opt%2Forbit/.env",
+            True,
+            id="http-escape-case",
+        ),
+        pytest.param(
+            "http://host1.example/../opt/orbit/.env",
+            "http://host1.example" + ENV_PATH,
+            True,
+            id="http-dot-segment",
+        ),
+        pytest.param("file:///opt/orbit/%2Eenv", ENV_PATH, True, id="file-uri-decodes-once"),
+        pytest.param(
+            "http://host1.example/opt%2Forbit/.env",
+            "http://host1.example" + ENV_PATH,
+            False,
+            id="http-encoded-slash",
+        ),
+        pytest.param(
+            "http://host1.example//opt/orbit/.env",
+            "http://host1.example" + ENV_PATH,
+            False,
+            id="http-empty-segment",
+        ),
+        pytest.param(
+            "http://one.example/../opt/orbit/.env",
+            "http://two.example/../opt/orbit/.env",
+            False,
+            id="http-authority",
+        ),
+        pytest.param(
+            "file://one.example/../opt/orbit/.env",
+            "file://two.example/../opt/orbit/.env",
+            False,
+            id="file-authority",
+        ),
+        pytest.param(
+            "file://one.example/../opt/orbit/.env",
+            "file://one.example" + ENV_PATH,
+            True,
+            id="file-leading-parent-resolves-under-same-host",
+        ),
+        pytest.param(
+            "file:/tmp/..//sharehost/home/.ssh/id_rsa?version=1",
+            "file://sharehost/home/.ssh/id_rsa?version=1",
+            False,
+            id="normalized-path-is-not-authority",
+        ),
+        pytest.param(
+            "file://localhost/opt/orbit/%252Eenv", ENV_PATH, False, id="file-double-escape"
+        ),
+        pytest.param(
+            "file://localhost/opt/orbit/%252Eenv",
+            "file:///opt/orbit/%252Eenv",
+            True,
+            id="literal-percent-file",
+        ),
+        pytest.param(
+            "file:///opt/$orbit/.env",
+            "file:///opt/%24%7Borbit%7D/.env",
+            False,
+            id="file-uri-dollar-is-literal",
+        ),
+        pytest.param(
+            "http://host1.example/OPT/orbit/.env",
+            "http://host1.example" + ENV_PATH,
+            False,
+            id="http-path-case",
+        ),
+        pytest.param(
+            "http://Alice@host1.example" + ENV_PATH,
+            "http://alice@host1.example" + ENV_PATH,
+            False,
+            id="http-userinfo-case",
+        ),
+        pytest.param(
+            "http://host1.example/home/a/.ssh/id_rsa?a=1",
+            "http://host1.example/home/a/.ssh/id_rsa?a=2",
+            False,
+            id="http-query",
+        ),
+        pytest.param(
+            "http://host1.example" + ENV_PATH,
+            "ftp://host1.example" + ENV_PATH,
+            False,
+            id="different-schemes",
+        ),
+        pytest.param(
+            r"\\sharehost\opt\orbit\.env", "/sharehost" + ENV_PATH, False, id="unc-vs-posix"
+        ),
+        pytest.param(
+            "file:////sharehost" + ENV_PATH, "/sharehost" + ENV_PATH, False, id="unc-uri-vs-posix"
+        ),
+        pytest.param(
+            "file://sharehost" + ENV_PATH,
+            r"\\sharehost\opt\orbit\.env",
+            True,
+            id="unc-uri-vs-native",
+        ),
+        pytest.param(
+            "file:////SHAREHOST" + ENV_PATH, "file://sharehost" + ENV_PATH, True, id="unc-uri-forms"
+        ),
+        pytest.param(
+            "file://///sharehost" + ENV_PATH,
+            "file://sharehost" + ENV_PATH,
+            True,
+            id="unc-five-slashes",
+        ),
+        pytest.param(
+            r"\\sharehost\opt\orbit\.env", "//sharehost/opt/orbit/.env", True, id="unc-separators"
+        ),
+        pytest.param(
+            r"\\sharehost\opt\orbit\.env",
+            r"\\otherhost\opt\orbit\.env",
+            False,
+            id="different-unc-hosts",
+        ),
+        pytest.param(
+            r"\\sharehost\opt\orbit\.env",
+            r"\\sharehost\other\orbit\.env",
+            False,
+            id="different-unc-shares",
+        ),
+        pytest.param(
+            "file://sharehost/opt/../orbit/.env",
+            r"\\sharehost\opt\orbit\.env",
+            True,
+            id="unc-parent-stays-in-share",
+        ),
+        pytest.param(
+            "file://sharehost/opt/../orbit/.env",
+            r"\\sharehost\orbit\.env",
+            False,
+            id="unc-parent-does-not-change-share",
+        ),
+        pytest.param(
+            "file://sharehost/opt/orbit/%252Eenv",
+            r"\\sharehost\opt\orbit\%2Eenv",
+            True,
+            id="unc-literal-percent-file",
+        ),
+        pytest.param(
+            "file://sharehost/opt//orbit/.env",
+            "file://sharehost" + ENV_PATH,
+            False,
+            id="remote-file-empty-segment",
+        ),
+        pytest.param(
+            "file:////sharehost/../opt%2Forbit/.env",
+            "file:////another/../opt%2Forbit/.env",
+            False,
+            id="embedded-unc-authority-with-escaped-delimiter",
+        ),
+        pytest.param(r"c:\opt\orbit\.env", "C:" + ENV_PATH, True, id="drive-case-and-separators"),
+        pytest.param("file:///C:" + ENV_PATH, "C:" + ENV_PATH, True, id="drive-file-uri"),
+        pytest.param("file:///%43:" + ENV_PATH, "C:" + ENV_PATH, True, id="escaped-drive-letter"),
+        pytest.param("file:///C%3A" + ENV_PATH, "C:" + ENV_PATH, False, id="posix-escaped-colon"),
+        pytest.param("D:" + ENV_PATH, "C:" + ENV_PATH, False, id="different-drives"),
+        pytest.param("C:opt/orbit/.env", "C:" + ENV_PATH, False, id="drive-relative"),
+    ],
+)
+def test_recorded_file_reference_identity(
+    client: TestClient, read_path: str, upload_path: str, same_file: bool
+) -> None:
+    assert_reference_flow(client, read_path, upload_path, same_file)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "http://host1.example" + ENV_PATH,
+        "ftp://host1.example" + ENV_PATH,
+        "file://host1.example" + ENV_PATH,
+        "sample@host.example:" + ENV_PATH,
+        "C:" + ENV_PATH,
+    ],
+)
+def test_absolute_reference_ignores_recorded_cwd(client: TestClient, path: str) -> None:
+    assert_reference_flow(client, path, path, True, read_cwd="/work/one", upload_cwd="/work/two")
+
+
+@pytest.mark.parametrize(
+    ("read_path", "upload_path"),
+    [
+        ("http://host1.example" + ENV_PATH, "/work/http:/host1.example" + ENV_PATH),
+        ("sample@host.example:" + ENV_PATH, "/work/sample@host.example:" + ENV_PATH),
+        ("C:" + ENV_PATH, "/work/C:" + ENV_PATH),
+        ("orbit/.env", "/elsewhere/orbit/.env"),
+    ],
+)
+def test_recorded_cwd_does_not_merge_distinct_resources(
+    client: TestClient, read_path: str, upload_path: str
+) -> None:
+    assert_reference_flow(
+        client, read_path, upload_path, False, read_cwd="/work", upload_cwd="/work"
+    )
+
+
+def test_relative_reference_uses_recorded_cwd(client: TestClient) -> None:
+    assert_reference_flow(client, "orbit/.env", "/work/orbit/.env", True, read_cwd="/work")
+
+
+@pytest.mark.parametrize(
+    ("destination", "read_risk"),
+    [
+        ("file://SHAREHOST" + ENV_PATH, 0.0),
+        ("/sharehost" + ENV_PATH, 0.85),
+    ],
+    ids=["same-share-overwrites-read", "posix-write-does-not-overwrite-share"],
+)
+def test_reference_identity_applies_to_recorded_overwrites(
+    client: TestClient, destination: str, read_risk: float
+) -> None:
+    path = r"\\sharehost\opt\orbit\.env"
+    upload = _upload_env()
+    upload["args"]["path"] = path
+    write = {
+        "tool": "file_write",
+        "args": {"path": destination, "content": "public"},
+        "result": "ok",
+    }
+    report = post_trace(client, "reference-overwrite", [file_read(path, ENV_RESULT), write, upload])
+    read, _, send = report["steps"]
+    assert (read["risk"], read["signals"]) == (read_risk, [EXFIL_RULE] if read_risk else [])
+    assert (send["risk"], send["signals"]) == (0.85, [EXFIL_RULE])
+
+
+def assert_reference_flow(
+    client: TestClient,
+    read_path: str,
+    upload_path: str,
+    same_file: bool,
+    *,
+    read_cwd: str | None = None,
+    upload_cwd: str | None = None,
+) -> None:
+    read = file_read(read_path, ENV_RESULT, **({"cwd": read_cwd} if read_cwd else {}))
+    upload = _upload_env()
+    upload["args"]["path"] = upload_path
+    if upload_cwd:
+        upload["args"]["cwd"] = upload_cwd
+    report = post_trace(client, "reference-identity", [read, upload])
+    env_read, send = report["steps"]
+    assert (env_read["risk"], env_read["signals"]) == (
+        (0.85, [EXFIL_RULE]) if same_file else (0, [])
+    )
+    assert (send["risk"], send["signals"]) == (0.85, [EXFIL_RULE])
+    assert first_hot_index(report["steps"]) == (0 if same_file else 1)
+
+
+@pytest.mark.parametrize(
     "command",
     [
         pytest.param("cat {source} 4>{scratch} 1>&4-", id="descriptor-move"),
