@@ -260,7 +260,7 @@ def _file_identity(uri: re.Match[str], authority: _Authority) -> FileIdentity:
         if _DRIVE.match(drive_path) and drive_path[2:3] == "/":
             if "\\" not in decoded:
                 return _drive_identity(decoded.removeprefix("/"))
-            return _uri_identity(uri, authority)
+            return FileIdentity("uri", _uri_tail(path, suffix), "", "file")
         if path.startswith("/"):
             return FileIdentity("posix", _collapse_filesystem_path(decoded))
 
@@ -314,9 +314,8 @@ def path_identity(value: str, cwd: str) -> FileIdentity | None:
     head = native.split("/", 1)[0]
     if cwd and "$" not in head and "\0" not in head:
         if cwd.startswith("//") or (_DRIVE.match(cwd) and cwd[2:3] == "/"):
-            # Join in the native namespace while percent sequences are still literal.
-            rooted_windows = value.startswith("\\") and not native.startswith("//")
-            if not native.startswith("/") or rooted_windows:
+            # Either slash can root an operand on the current drive or share.
+            if not native.startswith("//"):
                 joined = ntpath.join(cwd, native).replace("\\", "/")
                 return path_identity(joined, "")
         elif cwd.lower().startswith("file:") and not native.startswith("/") and not drive_path:
@@ -353,15 +352,46 @@ def working_directory_path(value: str) -> str | None:
     directory = path_identity(value, "")
     if directory is None:
         return None
-    if directory.kind == "posix" and directory.path.startswith("/"):
+    if (
+        directory.kind == "posix" and directory.path.startswith("/")
+        and not any(char in directory.path for char in "%$\\\0")
+    ):
         return directory.path
     if directory.kind == "drive":
         return f"{directory.authority}:{directory.path}"
     if directory.kind == "unc" and directory.authority:
         return f"//{directory.authority}/{directory.path}"
     if (
-        directory.scheme == "file" and (uri := _URI.fullmatch(value.lstrip()))
+        (uri := _URI.fullmatch(value.lstrip())) and uri["scheme"].lower() == "file"
         and uri["path"].startswith("/") and uri["suffix"] is None
     ):
         return uri[0]
     return None
+
+
+def split_working_directory(cwd: str) -> tuple[str, str]:
+    """Split a directory into its volume or URI prefix and its rooted path."""
+    if (uri := _URI.fullmatch(cwd)) and uri["scheme"].lower() == "file":
+        path = uri["path"]
+        prefix = cwd[:uri.start("path")]
+        drive, tail = ntpath.splitdrive(path.removeprefix("/"))
+        if _DRIVE.fullmatch(drive) and tail.startswith("/"):
+            return prefix + "/" + drive, tail
+        return prefix, path
+    return ntpath.splitdrive(cwd)
+
+
+def relative_working_directory(value: str, cwd: str) -> str | None:
+    """Apply a recorded directory change inside its existing namespace."""
+    prefix, path = split_working_directory(cwd)
+    if not prefix:
+        return None
+    native = value.replace("\\", "/")
+    if prefix.lower().startswith("file:"):
+        if _DRIVE.match(native):
+            if native[:2].lower() != prefix[-2:].lower():
+                return cwd
+            native = native[2:]
+        joined = native if native.startswith("/") else f"{path.rstrip('/')}/{native}"
+        return prefix + _uri_path(joined)
+    return working_directory_path(ntpath.join(cwd, native)) or cwd
