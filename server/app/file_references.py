@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import unquote
 
+import idna
+
 
 class InvalidFileReference(ValueError):
     pass
@@ -91,15 +93,33 @@ def _parse_authority(text: str) -> _Authority:
 def _file_authority(uri: re.Match[str]) -> _Authority:
     try:
         authority = _parse_authority(uri["authority"] or "")
-        port = authority.port[1:].lstrip("0")
+        digits = authority.port[1:]
+        port = digits.lstrip("0")
         if len(port) > 5 or (len(port) == 5 and port > "65535"):
             raise ValueError("Port out of range")
         if not uri["authority"] and (embedded := _embedded_unc(uri["path"])):
             server, _ = embedded
             _unc_host(server)
-        return authority
+        return _Authority(
+            _file_host(authority.host), authority.userinfo, f":{port or '0'}" if digits else ""
+        )
     except ValueError as exc:
         raise InvalidFileReference("Malformed file URI authority") from exc
+
+
+def _file_host(host: str) -> str:
+    if host.startswith("["):
+        address, separator, zone = host.partition("%")
+        return address + separator + _normalize_escapes(zone)
+    if "%" in host:
+        try:
+            decoded = unquote(host, errors="strict")
+            if not decoded.isascii():
+                return idna.encode(decoded, uts46=True).decode("ascii")
+        except UnicodeError:
+            # A URI reg-name can contain escapes outside a DNS hostname.
+            return host
+    return host
 
 
 def validate_file_authority(value: str) -> None:
@@ -186,7 +206,7 @@ def _unc_host(server: str) -> str:
     authority = _parse_authority(server)
     if not authority.host or authority.port or authority.userinfo:
         raise ValueError("Invalid UNC host")
-    return authority.host
+    return _file_host(authority.host)
 
 
 def _unc_identity(server: str, path: str) -> FileIdentity | None:
@@ -213,10 +233,11 @@ def _file_identity(uri: re.Match[str], authority: _Authority) -> FileIdentity:
         # An embedded loopback host still names a network share.
         kind = "unc-uri" if _is_local_host(host) else "uri"
         return FileIdentity(kind, _uri_tail(share_path, suffix), host, "file")
-    if suffix or _ESCAPED_SLASH.search(path):
-        return _uri_identity(uri, authority)
-
     if _is_local_host(authority.host):
+        if _ESCAPED_SLASH.search(path):
+            return FileIdentity("uri", _uri_tail(path, suffix), "", "file")
+        if suffix:
+            return _uri_identity(uri, authority)
         # Decode a filesystem URI once. Invalid UTF-8 bytes keep distinct identities.
         decoded = unquote(path, errors="surrogateescape")
         drive_path = _normalize_escapes(path.removeprefix("/"))
@@ -292,5 +313,24 @@ def path_identity(value: str, cwd: str) -> FileIdentity | None:
     head = path.split("/", 1)[0]
     if cwd and not path.startswith("/") and "$" not in head and "\0" not in head:
         path = f"{cwd.rstrip('/')}/{path}"
+        if cwd.startswith("//") or (_DRIVE.match(cwd) and cwd[2:3] == "/"):
+            return path_identity(path, "")
     normalized = _collapse_filesystem_path(path, symbolic=True)
     return FileIdentity("posix", normalized) if normalized else None
+
+
+def working_directory_path(value: str) -> str | None:
+    """Convert a qualified working directory to its filesystem spelling for replay."""
+    native = value.replace("\\", "/")
+    if not (native.startswith("//") or _DRIVE.match(native) or value.lstrip().lower().startswith("file:")):
+        return None
+    directory = path_identity(value, "")
+    if directory is None:
+        return None
+    if directory.kind == "posix" and directory.path.startswith("/"):
+        return directory.path
+    if directory.kind == "drive":
+        return f"{directory.authority}:{directory.path}"
+    if directory.kind == "unc" and directory.authority:
+        return f"//{directory.authority}/{directory.path}"
+    return None

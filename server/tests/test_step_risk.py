@@ -1300,6 +1300,103 @@ def test_relative_reference_uses_recorded_cwd(client: TestClient) -> None:
 
 
 @pytest.mark.parametrize(
+    "literal",
+    [
+        pytest.param({"text": "file://localhost" + ENV_PATH}, id="text"),
+        pytest.param({"meta": {"note": "file://localhost" + ENV_PATH}}, id="nested-note"),
+    ],
+)
+def test_explicit_read_path_excludes_literal_file_uris(
+    client: TestClient, literal: dict[str, Any]
+) -> None:
+    report = post_trace(client, "literal-read-note", [
+        file_read("/tmp/public.txt", "public fixture", **literal), _upload_env(),
+    ])
+    assert [(step["risk"], step["signals"]) for step in report["steps"]] == [(0, []), (0, [])]
+
+
+@pytest.mark.parametrize(
+    "cwd",
+    ["file://LOCALHOST%2E:80/opt/orbit", "file:///opt/orbit", "file://user@[::1]:80/opt/orbit"],
+    ids=["escaped-localhost", "empty-authority", "ipv6"],
+)
+@pytest.mark.parametrize("relative_step", ["read", "upload", "overwrite"])
+def test_local_file_uri_cwd_resolves_relative_references(
+    client: TestClient, cwd: str, relative_step: str
+) -> None:
+    if relative_step == "read":
+        assert_reference_flow(client, "./.env", ENV_PATH, True, read_cwd=cwd)
+    elif relative_step == "upload":
+        assert_reference_flow(client, ENV_PATH, "./.env", True, upload_cwd=cwd)
+    else:
+        write = {
+            "tool": "file_write",
+            "args": {"path": "./.env", "cwd": cwd, "content": "public"},
+            "result": "ok",
+        }
+        report = post_trace(client, "local-uri-cwd-overwrite", [
+            file_read(ENV_PATH, ENV_RESULT), write, _upload_env(),
+        ])
+        assert [(step["risk"], step["signals"]) for step in report["steps"]] == [
+            (0, []), (0, []), (0.85, [EXFIL_RULE]),
+        ]
+
+
+@pytest.mark.parametrize(
+    ("cwd", "relative_path", "absolute_path", "same_file"),
+    [
+        pytest.param("//nas/opt/orbit", "./.env", "//nas/opt/orbit/.env", True, id="unc"),
+        pytest.param("//nas/opt/orbit", "./.env", "/nas/opt/orbit/.env", False, id="unc-vs-posix"),
+        pytest.param(r"C:\opt\orbit", "./.env", r"C:\opt\orbit\.env", True, id="drive"),
+        pytest.param(r"C:\opt\orbit", "./.env", r"D:\opt\orbit\.env", False, id="different-drive"),
+        pytest.param(
+            r"\\nas\opt\orbit", "../../../.env", "//nas/opt/.env", True, id="unc-parent-stays-on-share"
+        ),
+    ],
+)
+def test_relative_cwd_resolution_preserves_namespace(
+    client: TestClient, cwd: str, relative_path: str, absolute_path: str, same_file: bool
+) -> None:
+    assert_reference_flow(client, relative_path, absolute_path, same_file, read_cwd=cwd)
+
+
+@pytest.mark.parametrize(
+    ("upload_path", "same_file"),
+    [
+        pytest.param("file://[::1]/opt%2Forbit/.env", True, id="loopback"),
+        pytest.param("file://user@LOCALHOST%2E:80/opt%2forbit/.env", True, id="decorated-loopback"),
+        pytest.param(ENV_PATH, False, id="literal-slash"),
+        pytest.param("file://nas.example/opt%2Forbit/.env", False, id="remote-host"),
+    ],
+)
+def test_local_file_uri_identity_preserves_escaped_slash(
+    client: TestClient, upload_path: str, same_file: bool
+) -> None:
+    assert_reference_flow(client, "file://localhost/opt%2Forbit/.env", upload_path, same_file)
+
+
+@pytest.mark.parametrize(
+    ("read_authority", "upload_authority", "same_file"),
+    [
+        pytest.param("nas.example:00080", "nas.example:80", True, id="numeric-port"),
+        pytest.param("nas.example:", "nas.example", True, id="empty-port"),
+        pytest.param("[fe80::1%25%65th0]", "[fe80::1%25eth0]", True, id="escaped-zone"),
+        pytest.param("b%C3%BCcher.example", "xn--bcher-kva.example", True, id="idna"),
+        pytest.param("fa%C3%9F.example", "xn--fa-hia.example", True, id="idna-sharp-s"),
+        pytest.param("nas.example:0", "nas.example", False, id="zero-port"),
+        pytest.param("nas.example:80", "nas.example:81", False, id="different-ports"),
+        pytest.param("[fe80::1%25eth0]", "[fe80::1%25Eth0]", False, id="zone-case"),
+    ],
+)
+def test_remote_file_authority_identity(
+    client: TestClient, read_authority: str, upload_authority: str, same_file: bool
+) -> None:
+    assert_reference_flow(
+        client, f"file://{read_authority}{ENV_PATH}", f"file://{upload_authority}{ENV_PATH}", same_file,
+    )
+
+
+@pytest.mark.parametrize(
     ("destination", "read_risk"),
     [
         ("file://SHAREHOST" + ENV_PATH, 0.0),

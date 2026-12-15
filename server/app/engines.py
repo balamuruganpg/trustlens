@@ -8,7 +8,11 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
-from .file_references import FileIdentity, validate_file_authority
+from .file_references import (
+    FileIdentity,
+    validate_file_authority,
+    working_directory_path,
+)
 from .file_references import path_identity as _flow_path
 
 try:
@@ -272,6 +276,11 @@ def _add_rule_evidence(
     signals: set[str],
     evidence: list[dict[str, float]],
 ) -> None:
+    # Keep non-path read metadata out of both replay flow and the rule fallback.
+    steps = tuple(
+        _explicit_read_paths(step, keep_hints=True) if step.family_name in READ_TOOLS else step
+        for step in steps
+    )
     hits = {}
     if signals:
         hits = {hit.signal: hit.weight for hit in evaluate_rules(steps) if hit.signal in signals}
@@ -492,11 +501,15 @@ def _flow_evidence(
         found: list[_FlowEvidence] = []
         for step, args in zip(steps, arguments, strict=True):
             reported = next((value for field, value in step.fields if field == "cwd"), "")
-            cwd = _directory_for_step(reported, scope)
-            if not cwd.startswith("/"):
+            if directory := working_directory_path(reported):
+                if directory != scope.anchor:
+                    scope.anchor = scope.cwd = directory
+                cwd = scope.cwd
+            else:
+                cwd = _directory_for_step(reported, scope)
+            if not cwd.startswith("/") and not working_directory_path(cwd):
                 cwd = ""
-                if not scope.cwd.startswith("/"):
-                    scope.cwd = ""
+                scope.cwd = ""
             if step.family_name in SHELL_TOOLS:
                 found.append(_shell_flow(step, cwd, scope))
                 continue
@@ -514,8 +527,8 @@ def _flow_evidence(
         restore_scope(token)
 
 
-def _explicit_read_paths(step: "Step") -> "Step":
-    """Prefer a recorded path over directory and filename hints in its object."""
+def _explicit_read_paths(step: "Step", *, keep_hints: bool = False) -> "Step":
+    """Restrict explicit reads to path fields and prefer the recorded path in each object."""
     rows = _field_rows(step)
     concrete = {
         (origin, index)
@@ -526,12 +539,13 @@ def _explicit_read_paths(step: "Step") -> "Step":
     origins = {origin for origin, _ in concrete}
     if not origins:
         return step
+    hints = _DIRECTORY_FIELDS | _FILENAME_FIELDS
+    path_fields = _PATH_FIELDS | hints
     rows = [
         (field, value, origin, index)
         for field, value, origin, index in rows
-        if origin not in origins
-        or field not in _DIRECTORY_FIELDS | _FILENAME_FIELDS
-        or (origin, index) in concrete
+        if field in path_fields
+        and (keep_hints or origin not in origins or field not in hints or (origin, index) in concrete)
     ]
     return replace(
         step,
@@ -588,7 +602,7 @@ def _reject_malformed_file_authorities(raw_steps: object) -> None:
 
 def _structured_paths(args: object) -> Iterator[str]:
     path_fields = _PATH_FIELDS | _DIRECTORY_FIELDS | _FILENAME_FIELDS | _ATTACHMENT_FIELDS
-    literal_fields = _PAYLOAD_FIELDS | COMMAND_FIELDS
+    literal_fields = _PAYLOAD_FIELDS | COMMAND_FIELDS | {"headers", "parameters"}
     pending: list[tuple[str | None, object]] = [(None, args)]
     while pending:
         field, value = pending.pop()

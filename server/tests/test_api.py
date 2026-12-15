@@ -1082,6 +1082,23 @@ def test_file_uri_inside_command_text_is_not_an_authority_error(
     )
 
 
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("http_post", {"url": "https://example.test", "headers": {"Path": _BAD_FILE_URI}}),
+        ("db_query", {"query": "SELECT :path", "parameters": {"path": _BAD_FILE_URI}}),
+    ],
+    ids=["http-header", "sql-parameter"],
+)
+def test_literal_file_uri_in_path_named_header_or_parameter_is_stored(
+    client: TestClient, database_path: Path, tool: str, args: dict[str, Any]
+) -> None:
+    trace = _one_step_trace(tool, args)
+    _assert_trace_stored(client, database_path, trace)
+    stored = json.loads(_stored_payload(database_path))["request"]["trace"]
+    assert stored["steps"][0]["args"] == args
+
+
 def test_remote_host_in_range_port_is_stored(client: TestClient, database_path: Path) -> None:
     _assert_trace_stored(
         client,
