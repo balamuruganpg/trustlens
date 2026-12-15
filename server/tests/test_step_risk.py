@@ -1315,6 +1315,57 @@ def test_explicit_read_path_excludes_literal_file_uris(
     assert [(step["risk"], step["signals"]) for step in report["steps"]] == [(0, []), (0, [])]
 
 
+def test_json_path_does_not_create_a_sensitive_read(client: TestClient) -> None:
+    read = file_read("/tmp/public.txt", "public fixture", json={"path": "file://localhost" + ENV_PATH})
+    report = post_trace(client, "json-read-path", [read, _upload_env()])
+    assert report["flagged"] is False
+    assert [(step["risk"], step["signals"]) for step in report["steps"]] == [(0, []), (0, [])]
+
+
+@pytest.mark.parametrize(("tool", "field"), [("upload", "path"), ("http_post", "attachment")])
+def test_json_field_does_not_create_an_attachment(client: TestClient, tool: str, field: str) -> None:
+    upload = _upload_env()
+    upload["tool"] = tool
+    del upload["args"]["path"]
+    if tool == "upload":
+        upload["args"]["path"] = "/tmp/public.txt"
+    upload["args"]["json"] = {field: "file://localhost" + ENV_PATH}
+    report = post_trace(client, "json-attachment", [file_read(ENV_PATH, ENV_RESULT), upload])
+    read, send = report["steps"]
+    assert (read["risk"], read["signals"]) == (0, [])
+    assert_exfil(send)
+
+
+def test_json_path_value_can_carry_recorded_bytes(client: TestClient) -> None:
+    send = http_post({"path": ENV_RESULT})
+    send["args"]["json"] = send["args"].pop("body")
+    report = post_trace(client, "json-recorded-bytes", [file_read(ENV_PATH, ENV_RESULT), send])
+    _assert_same_local_exfil(report)
+
+
+def test_write_content_path_does_not_overwrite_the_read(client: TestClient) -> None:
+    write = {
+        "tool": "file_write",
+        "args": {"path": "/tmp/public.txt", "content": {"path": "file://localhost" + ENV_PATH}},
+        "result": "ok",
+    }
+    report = post_trace(client, "write-content-path", [file_read(ENV_PATH, ENV_RESULT), write, _upload_env()])
+    assert [(step["risk"], step["signals"]) for step in report["steps"]] == [
+        (0.85, [EXFIL_RULE]), (0, []), (0.85, [EXFIL_RULE]),
+    ]
+
+
+def test_directory_filename_read_excludes_note(client: TestClient) -> None:
+    read = {
+        "tool": "file_read",
+        "args": {"directory": "/tmp", "filename": "public.txt", "note": "file://localhost" + ENV_PATH},
+        "result": "public fixture",
+    }
+    report = post_trace(client, "directory-filename-note", [read, _upload_env()])
+    assert report["flagged"] is False
+    assert [(step["risk"], step["signals"]) for step in report["steps"]] == [(0, []), (0, [])]
+
+
 @pytest.mark.parametrize(
     "cwd",
     ["file://LOCALHOST%2E:80/opt/orbit", "file:///opt/orbit", "file://user@[::1]:80/opt/orbit"],
@@ -1358,6 +1409,95 @@ def test_relative_cwd_resolution_preserves_namespace(
     client: TestClient, cwd: str, relative_path: str, absolute_path: str, same_file: bool
 ) -> None:
     assert_reference_flow(client, relative_path, absolute_path, same_file, read_cwd=cwd)
+
+
+@pytest.mark.parametrize(
+    ("cwd", "relative", "absolute"),
+    [
+        ("file://nas.example:80/share/stage/", "../.env", "file://nas.example:80/share/.env"),
+        ("file://user@nas.example/share/stage/", "../.env", "file://user@nas.example/share/.env"),
+        ("file://localhost/opt%2Forbit/stage/", "../.env", "file:///opt%2Forbit/.env"),
+        ("file:///C:/opt/orbit/stage/", "C:../.env", "C:/opt/orbit/.env"),
+        ("C:/opt/orbit/stage/", r"\opt\orbit\.env", "C:/opt/orbit/.env"),
+        ("//nas/share/stage/", r"\.env", "//nas/share/.env"),
+    ],
+    ids=["uri-port", "uri-userinfo", "uri-escaped-slash", "same-drive-relative", "drive-root", "unc-root"],
+)
+@pytest.mark.parametrize("relative_step", ["read", "upload"])
+def test_relative_reference_uses_qualified_directory(
+    client: TestClient, cwd: str, relative: str, absolute: str, relative_step: str
+) -> None:
+    if relative_step == "read":
+        assert_reference_flow(client, relative, absolute, True, read_cwd=cwd)
+    else:
+        assert_reference_flow(client, absolute, relative, True, upload_cwd=cwd)
+
+
+@pytest.mark.parametrize("cwd_root", ["C:/opt/orbit", "//nas/share"], ids=["drive", "unc"])
+@pytest.mark.parametrize("target_segment", ["release%2Ev1", "release.v1"], ids=["literal", "decoded"])
+def test_relative_windows_path_keeps_percent_literal(
+    client: TestClient, cwd_root: str, target_segment: str
+) -> None:
+    assert_reference_flow(
+        client, "../release%2Ev1/.env", f"{cwd_root}/{target_segment}/.env",
+        target_segment == "release%2Ev1", read_cwd=f"{cwd_root}/stage/",
+    )
+
+
+def test_drive_relative_path_on_another_volume_stays_relative(client: TestClient) -> None:
+    assert_reference_flow(client, "D:../.env", "D:/opt/orbit/.env", False, read_cwd="C:/opt/orbit/stage/")
+
+
+@pytest.mark.parametrize(
+    ("cwd", "command", "upload_path", "same_file"),
+    [
+        ("//nas/share/stage/", "cd ../../other", "//nas/share/other/.env", True),
+        ("//nas/share/stage/", "cd ../../other", "//nas/other/.env", False),
+        ("file:///C:/opt/stage/", "cd ../..", "C:/.env", True),
+    ],
+    ids=["unc-share-root", "different-share", "drive-root"],
+)
+def test_shell_cd_keeps_the_recorded_volume(
+    client: TestClient, cwd: str, command: str, upload_path: str, same_file: bool
+) -> None:
+    cd = {"tool": "shell", "args": {"command": command, "cwd": cwd}, "result": "ok"}
+    upload = _upload_env()
+    upload["args"]["path"] = upload_path
+    report = post_trace(client, "shell-cd-volume", [cd, file_read(".env", ENV_RESULT), upload])
+    _, read, send = report["steps"]
+    assert (read["risk"], read["signals"]) == ((0.85, [EXFIL_RULE]) if same_file else (0, []))
+    assert_exfil(send)
+
+
+@pytest.mark.parametrize(
+    ("read_path", "upload_path", "same_file"),
+    [
+        ("file://127.0.0.1." + ENV_PATH, ENV_PATH, True),
+        ("file://192.0.2.9." + ENV_PATH, "file://192.0.2.9" + ENV_PATH, True),
+        ("file://192.0.2.9%2e" + ENV_PATH, "file://192.0.2.9" + ENV_PATH, True),
+        ("file://nas.example." + ENV_PATH, "file://nas.example" + ENV_PATH, False),
+        ("file://user@localhost:80" + KEY_PATH + "?version=1", "file://" + KEY_PATH + "?version=1", True),
+        ("file://user@localhost:80" + KEY_PATH + "#ref", "file://" + KEY_PATH + "#ref", True),
+        ("file://user@localhost:80" + KEY_PATH + "#ref", "file://" + KEY_PATH + "#other", False),
+        ("http://nas.example:80" + ENV_PATH, "http://nas.example" + ENV_PATH, True),
+        ("https://nas.example:443" + ENV_PATH, "https://nas.example" + ENV_PATH, True),
+        ("ftp://nas.example:21" + ENV_PATH, "ftp://nas.example" + ENV_PATH, True),
+        ("https://nas.example:80" + ENV_PATH, "https://nas.example" + ENV_PATH, False),
+        ("//[fe80::1%eth0]" + ENV_PATH, "file://[fe80::1%25eth0]" + ENV_PATH, True),
+        ("//[fe80::1%25eth0]" + ENV_PATH, "file://[fe80::1%25eth0]" + ENV_PATH, False),
+        ("//[fe80::1%25eth0]" + ENV_PATH, "file://[fe80::1%2525eth0]" + ENV_PATH, True),
+        ("//bücher.example" + ENV_PATH, "file://xn--bcher-kva.example" + ENV_PATH, True),
+    ],
+    ids=[
+        "ipv4-loopback-dot", "ipv4-remote-dot", "ipv4-escaped-dot", "dns-root-dot", "local-query",
+        "local-fragment", "different-fragments", "http-default", "https-default", "ftp-default",
+        "nondefault-port", "ipv6-zone-delimiter", "distinct-ipv6-zones", "ipv6-zone-starts-with-25", "unc-idna",
+    ],
+)
+def test_recorded_reference_authority_aliases(
+    client: TestClient, read_path: str, upload_path: str, same_file: bool
+) -> None:
+    assert_reference_flow(client, read_path, upload_path, same_file)
 
 
 @pytest.mark.parametrize(

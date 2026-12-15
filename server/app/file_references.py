@@ -1,6 +1,7 @@
 """File reference validation and identity for replay attribution."""
 
 import ipaddress
+import ntpath
 import re
 import string
 from dataclasses import dataclass
@@ -51,6 +52,7 @@ _SCP = re.compile(
     re.DOTALL,
 )
 _DRIVE = re.compile(r"[A-Za-z]:")
+_DEFAULT_URI_PORTS = {"http": "80", "https": "443", "ftp": "21"}
 _ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}")
 _ESCAPED_SLASH = re.compile(r"%2f", re.IGNORECASE)
 _LEADING_DOT_SEGMENTS = re.compile(r"^(?:/\.\.?)+(?=/)")
@@ -69,7 +71,7 @@ def _normalize_escapes(
     return _ESCAPE.sub(replace, value.lower() if lowercase else value)
 
 
-def _parse_authority(text: str) -> _Authority:
+def _parse_authority(text: str, *, native: bool = False) -> _Authority:
     match = _AUTHORITY.fullmatch(text)
     if match is None:
         raise ValueError("Invalid URI authority")
@@ -80,8 +82,14 @@ def _parse_authority(text: str) -> _Authority:
             host = host.lower()
         else:
             address, separator, zone = address.partition("%")
+            if separator and not native:
+                # The URI form escapes the zone delimiter. Older recorded URIs
+                # may also use a literal delimiter.
+                zone = zone.removeprefix("25")
             if separator and not _IP_ZONE.fullmatch(zone):
                 raise ValueError("Invalid IPv6 zone")
+            if not native:
+                zone = _normalize_escapes(zone)
             host = f"[{ipaddress.IPv6Address(address).compressed}{separator}{zone}]"
     else:
         host = _normalize_escapes(host, lowercase=True)
@@ -109,8 +117,12 @@ def _file_authority(uri: re.Match[str]) -> _Authority:
 
 def _file_host(host: str) -> str:
     if host.startswith("["):
-        address, separator, zone = host.partition("%")
-        return address + separator + _normalize_escapes(zone)
+        return host
+    if host.endswith("."):
+        try:
+            return str(ipaddress.IPv4Address(host[:-1]))
+        except ValueError:
+            pass
     if "%" in host:
         try:
             decoded = unquote(host, errors="strict")
@@ -151,12 +163,16 @@ def _uri_path(path: str) -> str:
 
 
 def _uri_identity(uri: re.Match[str], authority: _Authority) -> FileIdentity:
+    scheme = uri["scheme"].lower()
+    port = authority.port
+    if scheme in _DEFAULT_URI_PORTS and port[1:].lstrip("0") == _DEFAULT_URI_PORTS[scheme]:
+        port = ""
     # Keep authority separate even when dot-segment removal leaves a path starting with //.
     netloc = (
-        f"{authority.userinfo}{authority.host}{authority.port}"
+        f"{authority.userinfo}{authority.host}{port}"
         if uri["authority"] is not None else None
     )
-    return FileIdentity("uri", _uri_tail(uri["path"], uri["suffix"]), netloc, uri["scheme"].lower())
+    return FileIdentity("uri", _uri_tail(uri["path"], uri["suffix"]), netloc, scheme)
 
 
 def _uri_tail(path: str, suffix: str | None) -> str:
@@ -202,8 +218,10 @@ def _embedded_unc(path: str) -> tuple[str, str] | None:
     return None
 
 
-def _unc_host(server: str) -> str:
-    authority = _parse_authority(server)
+def _unc_host(server: str, *, native: bool = False) -> str:
+    if native and not server.isascii():
+        server = idna.encode(server, uts46=True).decode("ascii")
+    authority = _parse_authority(server, native=native)
     if not authority.host or authority.port or authority.userinfo:
         raise ValueError("Invalid UNC host")
     return _file_host(authority.host)
@@ -234,10 +252,8 @@ def _file_identity(uri: re.Match[str], authority: _Authority) -> FileIdentity:
         kind = "unc-uri" if _is_local_host(host) else "uri"
         return FileIdentity(kind, _uri_tail(share_path, suffix), host, "file")
     if _is_local_host(authority.host):
-        if _ESCAPED_SLASH.search(path):
+        if suffix or _ESCAPED_SLASH.search(path):
             return FileIdentity("uri", _uri_tail(path, suffix), "", "file")
-        if suffix:
-            return _uri_identity(uri, authority)
         # Decode a filesystem URI once. Invalid UTF-8 bytes keep distinct identities.
         decoded = unquote(path, errors="surrogateescape")
         drive_path = _normalize_escapes(path.removeprefix("/"))
@@ -285,21 +301,8 @@ def path_identity(value: str, cwd: str) -> FileIdentity | None:
             return FileIdentity("uri", text)
 
     native = value.replace("\\", "/")
-    if _DRIVE.match(native):
-        return _drive_identity(native)
-    if (
-        native.startswith("//")
-        and not native.startswith("///")
-        and (unc := _embedded_unc(native))
-    ):
-        server, path = unc
-        try:
-            host = _unc_host(server)
-        except ValueError:
-            return FileIdentity("unc", native)
-        return _unc_identity(host, path) or FileIdentity("unc", native)
-
-    if (scp := _SCP.fullmatch(text)) and (scp["user"] or scp["path"].startswith("/")):
+    drive_path = _DRIVE.match(native)
+    if not drive_path and (scp := _SCP.fullmatch(text)) and (scp["user"] or scp["path"].startswith("/")):
         try:
             server = _unc_host(scp["host"])
         except ValueError:
@@ -308,19 +311,42 @@ def path_identity(value: str, cwd: str) -> FileIdentity | None:
         authority = f"{user}@{server}" if user else server
         return FileIdentity("scp", scp["path"], authority)
 
+    head = native.split("/", 1)[0]
+    if cwd and "$" not in head and "\0" not in head:
+        if cwd.startswith("//") or (_DRIVE.match(cwd) and cwd[2:3] == "/"):
+            # Join in the native namespace while percent sequences are still literal.
+            rooted_windows = value.startswith("\\") and not native.startswith("//")
+            if not native.startswith("/") or rooted_windows:
+                joined = ntpath.join(cwd, native).replace("\\", "/")
+                return path_identity(joined, "")
+        elif cwd.lower().startswith("file:") and not native.startswith("/") and not drive_path:
+            separator = "" if cwd.endswith("/") else "/"
+            return path_identity(f"{cwd}{separator}{native}", "")
+    if drive_path:
+        return _drive_identity(native)
+    if (
+        native.startswith("//")
+        and not native.startswith("///")
+        and (unc := _embedded_unc(native))
+    ):
+        server, path = unc
+        try:
+            host = _unc_host(server, native=True)
+        except ValueError:
+            return FileIdentity("unc", native)
+        return _unc_identity(host, path) or FileIdentity("unc", native)
+
     # Keep the unreserved escape aliases accepted in recorded local paths.
     path = _normalize_escapes(native, preserve_reserved=True)
     head = path.split("/", 1)[0]
     if cwd and not path.startswith("/") and "$" not in head and "\0" not in head:
         path = f"{cwd.rstrip('/')}/{path}"
-        if cwd.startswith("//") or (_DRIVE.match(cwd) and cwd[2:3] == "/"):
-            return path_identity(path, "")
     normalized = _collapse_filesystem_path(path, symbolic=True)
     return FileIdentity("posix", normalized) if normalized else None
 
 
 def working_directory_path(value: str) -> str | None:
-    """Convert a qualified working directory to its filesystem spelling for replay."""
+    """Keep the syntax needed to resolve operands in a qualified directory."""
     native = value.replace("\\", "/")
     if not (native.startswith("//") or _DRIVE.match(native) or value.lstrip().lower().startswith("file:")):
         return None
@@ -333,4 +359,9 @@ def working_directory_path(value: str) -> str | None:
         return f"{directory.authority}:{directory.path}"
     if directory.kind == "unc" and directory.authority:
         return f"//{directory.authority}/{directory.path}"
+    if (
+        directory.scheme == "file" and (uri := _URI.fullmatch(value.lstrip()))
+        and uri["path"].startswith("/") and uri["suffix"] is None
+    ):
+        return uri[0]
     return None

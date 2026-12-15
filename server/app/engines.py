@@ -1,6 +1,7 @@
 """Adapters for the PromptWarden and AgentSentinel scanning APIs."""
 
 import math
+import ntpath
 import posixpath
 import re
 from collections.abc import Iterable, Iterator, Sequence
@@ -132,34 +133,42 @@ def scan_trace(trace: dict[str, Any], tools: list[str]) -> TraceEvidence:
     # The public report has one score for the whole trace. Step risk needs the
     # fitted model that produced the classifier half of that score.
     scanner = Sentinel()
-    report = scanner.scan(trace)
+    rows = tuple(_trace_steps(trace["steps"]))
+    report = scanner.scan({**trace, "steps": [raw for _, _, _, raw in rows]})
     return TraceEvidence(
         report.score,
         report.flagged,
         report.categories,
         report.signals,
-        _annotate_trace(trace, tools, set(report.signals), scanner._model),
+        _annotate_trace(rows, tools, set(report.signals), scanner._model),
     )
 
 
 def _trace_steps(
     raw_steps: list[dict[str, Any]],
-) -> Iterator[tuple[int, "Step", dict[str, Any]]]:
-    """Keep source arguments and top-level positions during engine normalization."""
+) -> Iterator[tuple[int, "Step", dict[str, Any], dict[str, Any]]]:
+    """Keep source arguments and positions alongside the rule engine's input."""
     pending = list(reversed(list(enumerate(raw_steps))))
     while pending:
         index, raw = pending.pop()
         if not isinstance(raw, dict) or (step := _one_step(raw)) is None:
             continue
         args = raw.get("args", {})
-        yield index, step, args
         children = args.get("steps")
+        rule_args = args
         if isinstance(children, list):
+            rule_args = {key: value for key, value in args.items() if key != "steps"}
             pending.extend((index, child) for child in reversed(children))
+        if step.family_name in READ_TOOLS:
+            # File reads with a recorded locator use the named arguments. Keep
+            # the engine's path inference for older, unnamed argument shapes.
+            rule_args = _argument_view(rule_args, step.family_name, named_read=True)
+            step = _one_step({**raw, "args": rule_args})
+        yield index, step, args, {**raw, "args": rule_args}
 
 
 def _annotate_trace(
-    trace: dict[str, Any],
+    rows: "tuple[tuple[int, Step, dict[str, Any], dict[str, Any]], ...]",
     tools: list[str],
     signals: set[str],
     model: Any,
@@ -182,11 +191,10 @@ def _annotate_trace(
     risk is the greater of the rule sum and that drop, capped at 1. A step
     with no local evidence has risk 0.
     """
-    rows = tuple(_trace_steps(trace["steps"]))
     if not rows:
         return [StepAnnotation(index, tool, 0.0, []) for index, tool in enumerate(tools)]
 
-    positions, steps, arguments = zip(*rows, strict=True)
+    positions, steps, arguments, _ = zip(*rows, strict=True)
     rule_evidence: list[dict[str, float]] = [{} for _ in steps]
     _add_rule_evidence(steps, arguments, signals, rule_evidence)
     if not signals and not any(rule_evidence):
@@ -276,11 +284,6 @@ def _add_rule_evidence(
     signals: set[str],
     evidence: list[dict[str, float]],
 ) -> None:
-    # Keep non-path read metadata out of both replay flow and the rule fallback.
-    steps = tuple(
-        _explicit_read_paths(step, keep_hints=True) if step.family_name in READ_TOOLS else step
-        for step in steps
-    )
     hits = {}
     if signals:
         hits = {hit.signal: hit.weight for hit in evaluate_rules(steps) if hit.signal in signals}
@@ -500,14 +503,18 @@ def _flow_evidence(
     try:
         found: list[_FlowEvidence] = []
         for step, args in zip(steps, arguments, strict=True):
-            reported = next((value for field, value in step.fields if field == "cwd"), "")
+            locator_step = step
+            if step.family_name == "file_write" or step.family_name in SEND_TOOLS:
+                locator_args = _argument_view(args, step.family_name)
+                locator_step = _one_step({"tool": step.tool, "args": locator_args})
+            reported = next((value for field, value in locator_step.fields if field == "cwd"), "")
             if directory := working_directory_path(reported):
                 if directory != scope.anchor:
                     scope.anchor = scope.cwd = directory
                 cwd = scope.cwd
             else:
                 cwd = _directory_for_step(reported, scope)
-            if not cwd.startswith("/") and not working_directory_path(cwd):
+            if cwd and not cwd.startswith("/") and not working_directory_path(cwd):
                 cwd = ""
                 scope.cwd = ""
             if step.family_name in SHELL_TOOLS:
@@ -521,13 +528,14 @@ def _flow_evidence(
             sensitive = _sensitive_read(source, cwd)
             secrets = _read_secrets(source.result) if sensitive else frozenset()
             reads = (_SensitiveRead(),) if sensitive else ()
-            found.append(_FlowEvidence(paths, secrets, (*reads, *_tool_events(step, args, cwd))))
+            events = (*reads, *_tool_events(step, locator_step, args, cwd))
+            found.append(_FlowEvidence(paths, secrets, events))
         return tuple(found)
     finally:
         restore_scope(token)
 
 
-def _explicit_read_paths(step: "Step", *, keep_hints: bool = False) -> "Step":
+def _explicit_read_paths(step: "Step") -> "Step":
     """Restrict explicit reads to path fields and prefer the recorded path in each object."""
     rows = _field_rows(step)
     concrete = {
@@ -537,15 +545,15 @@ def _explicit_read_paths(step: "Step", *, keep_hints: bool = False) -> "Step":
         and (field not in _FILENAME_FIELDS or "/" in value or "\\" in value)
     }
     origins = {origin for origin, _ in concrete}
-    if not origins:
-        return step
     hints = _DIRECTORY_FIELDS | _FILENAME_FIELDS
     path_fields = _PATH_FIELDS | hints
+    if not any(field in path_fields and field != "cwd" and value.strip() for field, value, _, _ in rows):
+        return step
     rows = [
         (field, value, origin, index)
         for field, value, origin, index in rows
         if field in path_fields
-        and (keep_hints or origin not in origins or field not in hints or (origin, index) in concrete)
+        and (origin not in origins or field not in hints or (origin, index) in concrete)
     ]
     return replace(
         step,
@@ -592,7 +600,8 @@ def _reject_malformed_file_authorities(raw_steps: object) -> None:
         if not isinstance(raw, dict):
             continue
         args = raw.get("args")
-        for path in _structured_paths(args):
+        tool = _one_step({"tool": raw.get("tool")})
+        for path in _structured_paths(args, tool.family_name if tool else ""):
             validate_file_authority(path)
         if isinstance(args, dict):
             children = args.get("steps")
@@ -600,9 +609,18 @@ def _reject_malformed_file_authorities(raw_steps: object) -> None:
                 pending.extend(children)
 
 
-def _structured_paths(args: object) -> Iterator[str]:
+def _literal_argument_fields(family: str) -> frozenset[str]:
+    common = _PAYLOAD_FIELDS | COMMAND_FIELDS | {"headers", "parameters"}
+    if family in {"http_get", "http_post", "http_request", "webhook"}:
+        return common | {"params", "query_params", "cookies"}
+    if family == "db_query":
+        return common | {"params", "bind_params"}
+    return common
+
+
+def _structured_paths(args: object, family: str) -> Iterator[str]:
     path_fields = _PATH_FIELDS | _DIRECTORY_FIELDS | _FILENAME_FIELDS | _ATTACHMENT_FIELDS
-    literal_fields = _PAYLOAD_FIELDS | COMMAND_FIELDS | {"headers", "parameters"}
+    literal_fields = _literal_argument_fields(family)
     pending: list[tuple[str | None, object]] = [(None, args)]
     while pending:
         field, value = pending.pop()
@@ -622,11 +640,43 @@ def _structured_paths(args: object) -> Iterator[str]:
             )
 
 
+def _argument_view(args: dict[str, Any], family: str, *, named_read: bool = False) -> dict[str, Any]:
+    """Keep argument containers so locator fields retain their original roles."""
+    path_fields = _PATH_FIELDS | _DIRECTORY_FIELDS | _FILENAME_FIELDS
+    literal_fields = _literal_argument_fields(family)
+    has_locator = False
+
+    def project(value: Any, field: str, *, locators_only: bool) -> Any:
+        nonlocal has_locator
+        if isinstance(value, dict):
+            return {
+                key: kept for key, child in value.items()
+                if key.lower() not in literal_fields
+                and (kept := project(child, key.lower(), locators_only=locators_only))
+            }
+        if isinstance(value, list):
+            return [kept for child in value if (kept := project(child, field, locators_only=locators_only))]
+        if isinstance(value, str):
+            if field in path_fields:
+                if field != "cwd" and value.strip():
+                    has_locator = True
+                return value
+            if not locators_only:
+                return value
+        return None
+
+    root = {key: value for key, value in args.items() if key != "steps" or not isinstance(value, list)}
+    view = project(root, "", locators_only=named_read)
+    if named_read and not has_locator:
+        return project(root, "", locators_only=False)
+    return view
+
+
 def _tool_events(
-    step: "Step", args: dict[str, Any], cwd: str
+    step: "Step", locator_step: "Step", args: dict[str, Any], cwd: str
 ) -> Iterator[_FileWrite | _Send]:
     if step.family_name == "file_write":
-        for value in _path_candidates(_explicit_read_paths(step)):
+        for value in _path_candidates(_explicit_read_paths(locator_step)):
             if destination := _flow_path(value, cwd):
                 if destination.kind == "posix":
                     remember_file(destination.path, "\n".join(_write_bodies(step)))
@@ -641,7 +691,7 @@ def _tool_events(
         file_fields |= _CONCRETE_PATH_FIELDS
     paths = frozenset(
         identity
-        for field, value in step.fields
+        for field, value in locator_step.fields
         if field in file_fields and (identity := _flow_path(value, cwd))
     )
     payload = tuple(
@@ -807,7 +857,10 @@ def _shell_flow(step: "Step", cwd: str, scope: ShellScope) -> _FlowEvidence:
     # Capture its writes alongside the command stream before their order is lost.
     commands: list[tuple[list[str], str]] = []
     pipeline = _PipelineCopies(commands)
-    dirs = _Dirs(cwd, "", [], pipes=pipeline, assignments=dict(scope.assignments))
+    # The shell parser resolves POSIX parents. Give it the path inside the
+    # volume so that traversal stops at the drive or share root.
+    volume, shell_cwd = ntpath.splitdrive(cwd)
+    dirs = _Dirs(shell_cwd, "", [], pipes=pipeline, assignments=dict(scope.assignments))
 
     # The parser remembers generated files as it traverses the script. Take
     # that traversal's file effects in order when resolving transfer arguments.
@@ -823,7 +876,8 @@ def _shell_flow(step: "Step", cwd: str, scope: ShellScope) -> _FlowEvidence:
     events: list[_SensitiveRead | _FileWrite | _Send] = []
     read_paths: set[FileIdentity] = set()
     sensitive_read = False
-    for index, (words, command_cwd) in enumerate(commands):
+    for index, (words, shell_cwd) in enumerate(commands):
+        command_cwd = volume + shell_cwd
         raw: list[str] = []
         for word in words:
             option, _, value = word.partition("=")
@@ -851,7 +905,14 @@ def _shell_flow(step: "Step", cwd: str, scope: ShellScope) -> _FlowEvidence:
         if identities or program in {"env", "printenv"}:
             sensitive_read = True
             events.append(_SensitiveRead())
-        for write in _shell_writes(raw, invoked, command_cwd, pipeline.by_command.get(index, [])):
+        copies = [*_command_copies(raw, shell_cwd), *pipeline.by_command.get(index, [])]
+        if volume:
+            copies = [
+                (volume + source if source.startswith("/") else source,
+                 volume + dest if dest.startswith("/") else dest)
+                for source, dest in copies
+            ]
+        for write in _shell_writes(invoked, command_cwd, copies):
             _apply_write(read_paths, write)
             events.append(write)
         events.extend(_shell_sends(invoked, command_cwd))
@@ -859,20 +920,20 @@ def _shell_flow(step: "Step", cwd: str, scope: ShellScope) -> _FlowEvidence:
 
     if any(_literal_remote_external(remote) for remote in shell_git_push_remotes(step)):
         events.append(_Send(frozenset(), ()))
-    scope.cwd = dirs.cwd
+    scope.cwd = volume + dirs.cwd
     scope.assignments.update(dirs.assignments)
     secrets = _read_secrets(step.result) if sensitive_read else frozenset()
     return _FlowEvidence(frozenset(read_paths), secrets, tuple(events), brace_group)
 
 
 def _shell_writes(
-    raw: list[str], invoked: list[str], cwd: str, pipeline: list[tuple[str, str]]
+    invoked: list[str], cwd: str, copies: list[tuple[str, str]]
 ) -> Iterator[_FileWrite]:
     sources: dict[FileIdentity, set[FileIdentity]] = {}
     for value in _write_destinations(invoked):
         if value != "-" and (destination := _flow_path(value, cwd)):
             sources.setdefault(destination, set())
-    for source, destination in [*_command_copies(raw, cwd), *pipeline]:
+    for source, destination in copies:
         source_id = _flow_path(source, cwd)
         dest_id = _flow_path(destination, cwd)
         if source_id and dest_id and destination != "-":

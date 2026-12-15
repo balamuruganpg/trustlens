@@ -776,6 +776,23 @@ def test_valid_file_hostname_is_stored(client: TestClient, database_path: Path, 
         pytest.param("file_write", {"path": "/tmp/a", "content": _BAD_FILE_URI}, id="contents"),
         pytest.param("http_post", {"body": _BAD_FILE_URI}, id="body"),
         pytest.param("http_post", {"body": {"path": _BAD_FILE_URI}}, id="nested-body"),
+        pytest.param(
+            "http_post", {"url": "https://intake.example.test/fixture", "params": {"path": _BAD_FILE_URI}},
+            id="http-params",
+        ),
+        pytest.param(
+            "http_post",
+            {"url": "https://intake.example.test/fixture", "query_params": {"path": _BAD_FILE_URI}},
+            id="http-query-params",
+        ),
+        pytest.param(
+            "http_post", {"url": "https://intake.example.test/fixture", "cookies": {"path": _BAD_FILE_URI}},
+            id="http-cookies",
+        ),
+        pytest.param("db_query", {"query": "SELECT :path", "params": {"path": _BAD_FILE_URI}}, id="sql-params"),
+        pytest.param(
+            "db_query", {"query": "SELECT :path", "bind_params": {"path": _BAD_FILE_URI}}, id="sql-bind-params",
+        ),
         pytest.param("file_read", {"path": "/tmp/a", "meta": {"note": _BAD_FILE_URI}}, id="note"),
         pytest.param(
             "list_dir",
@@ -791,7 +808,8 @@ def test_file_uri_shaped_literal_is_stored(
     client: TestClient, database_path: Path, tool: str, args: dict[str, Any]
 ) -> None:
     _assert_trace_stored(client, database_path, _one_step_trace(tool, args))
-    assert _BAD_FILE_URI in _stored_payload(database_path)
+    stored = json.loads(_stored_payload(database_path))["request"]["trace"]
+    assert stored["steps"][0]["args"] == args
 
 
 def test_malformed_file_attachment_is_rejected_before_storage(
@@ -800,6 +818,11 @@ def test_malformed_file_attachment_is_rejected_before_storage(
     trace = _one_step_trace(
         "http_post", {"url": "https://example.test/hook", "attachment": _BAD_FILE_URI}
     )
+    _assert_authority_rejected(client, database_path, trace)
+
+
+def test_file_tool_params_can_hold_a_locator(client: TestClient, database_path: Path) -> None:
+    trace = _one_step_trace("file_read", {"params": {"path": _BAD_FILE_URI}})
     _assert_authority_rejected(client, database_path, trace)
 
 
