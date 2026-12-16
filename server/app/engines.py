@@ -7,6 +7,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote_plus, urlsplit
 
 from .file_references import (
     FileIdentity,
@@ -61,9 +62,11 @@ try:
     )
     from agentsentinel.classifier import extract_features
     from agentsentinel.rules import (
+        _DESTINATION_FIELDS,
         _DIRECTORY_FIELDS,
         _ENCODED,
         _FILENAME_FIELDS,
+        _LIST_TOOLS,
         _NON_LITERAL_PATH,
         _PATH_FIELDS,
         _SECRET_BLOB_MAX,
@@ -178,6 +181,10 @@ def _rule_steps(
         family = step.family_name
         reported = _recorded_directory(args, family)
         cwd = _step_directory(reported, scope)
+        if family == "http_get" and any(_http_query_payload(args)):
+            # Query-bearing GETs act as content sends, like an HTTP request with method GET.
+            family = "http_request"
+            raw = {**raw, "tool": family}
         rule_args = _rule_arguments(args, family, cwd, reported)
         rule_raw = {**raw, "args": rule_args}
         step = _one_step(rule_raw)
@@ -494,12 +501,17 @@ class _FlowEvidence:
 
 _CWD_FIELDS = frozenset({"cwd", "workdir", "working_directory"})
 _LOCATOR_FIELDS = (_PATH_FIELDS | _DIRECTORY_FIELDS | _FILENAME_FIELDS) - _CWD_FIELDS
+_FILE_MUTATIONS = frozenset({"file_write", "file_delete", "delete", "rm"})
+_FILE_OPERAND_TOOLS = READ_TOOLS | _LIST_TOOLS | _FILE_MUTATIONS
 _ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)")
 _PAYLOAD_FIELDS = frozenset({"body", "data", "json", "payload", "content", "message", "text"})
-_WRITE_BODY_FIELDS = _PAYLOAD_FIELDS | {"contents", "new_content", "file_contents"}
+_WRITE_BODY_FIELDS = _PAYLOAD_FIELDS | {
+    "contents", "new_content", "file_contents", "source", "src", "input", "code",
+}
 _EMAIL_PAYLOAD_FIELDS = frozenset({"subject", "html"})
 _HTTP_TOOLS = frozenset({"http_get", "http_post", "http_request", "webhook", "upload"})
-_HTTP_DATA_FIELDS = frozenset({"form", "query", "params", "query_params", "cookies"})
+_HTTP_QUERY_FIELDS = frozenset({"query", "params", "query_params"})
+_HTTP_DATA_FIELDS = _HTTP_QUERY_FIELDS | {"form", "cookies", "request_body", "requestbody"}
 _ATTACHMENT_FIELDS = frozenset({"attachment", "attachments", "files"})
 _DESTINATION_URL = re.compile(r"(?!file:)[A-Za-z][A-Za-z0-9+.-]+://", re.IGNORECASE)
 _SHELL_WORD = r"""(?:\\[\s\S]|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|[^\s\\'";&|()<>])+"""
@@ -533,12 +545,12 @@ def _flow_evidence(
                 continue
             paths = frozenset()
             if family in READ_TOOLS:
-                locator_args = _argument_view(args, family, named_read=True, include_cwd=False)
-                operands = tuple(_file_operands(locator_args, cwd))
+                operands = tuple(_file_operands(args, family, cwd))
                 if operands:
                     paths = _read_identities(operands, step.result)
                     sensitive = bool(paths)
                 else:
+                    locator_args = _argument_view(args, family, named_read=True, include_cwd=False)
                     legacy = _one_step({"tool": step.tool, "args": locator_args, "result": step.result})
                     paths = _read_identities(
                         ((path, cwd) for path in _path_candidates(legacy)), step.result
@@ -563,7 +575,7 @@ def _step_directory(reported: str, scope: ShellScope) -> str:
     if reported and scope.cwd:
         value = _substitute_assignments(reported)
         if (
-            value and not value.startswith("/") and _NON_LITERAL_PATH.isdisjoint(value)
+            value and _NON_LITERAL_PATH.isdisjoint(value)
             and (directory := relative_working_directory(value, scope.cwd))
         ):
             scope.anchor = scope.cwd = directory
@@ -640,7 +652,7 @@ def _literal_argument_fields(family: str) -> frozenset[str]:
     if family in _HTTP_TOOLS:
         return common | _HTTP_DATA_FIELDS
     if family == "db_query":
-        return common | {"params", "bind_params"}
+        return common | {"params", "bind_params", "bindings"}
     if family == "file_write":
         return common | _WRITE_BODY_FIELDS
     if family == "email_send":
@@ -648,7 +660,7 @@ def _literal_argument_fields(family: str) -> frozenset[str]:
     return common
 
 
-def _argument_objects(args: dict[str, Any], literal_fields: frozenset[str]) -> Iterator[dict[str, Any]]:
+def _argument_objects(args: object, literal_fields: frozenset[str]) -> Iterator[dict[str, Any]]:
     """Visit argument wrappers without descending into literal data."""
     pending: list[object] = [args]
     while pending:
@@ -672,8 +684,11 @@ def _object_directory(args: dict[str, Any]) -> str:
 
 
 def _recorded_directory(args: dict[str, Any], family: str) -> str:
+    if family in _FILE_OPERAND_TOOLS:
+        # Nested file arguments have local directories and do not change the step's scope.
+        return _object_directory(args)
     excluded = _literal_argument_fields(family)
-    if family in SEND_TOOLS:
+    if family in SEND_TOOLS or family == "http_get":
         excluded |= _ATTACHMENT_FIELDS
     return next((
         directory for obj in _argument_objects(args, excluded)
@@ -692,34 +707,9 @@ def _rule_arguments(
             view["payload"] = list(payload)
         return view
     if family in READ_TOOLS:
-        view = _argument_view(args, family, named_read=True, include_cwd=False)
-        # A sensitive directory name may describe context for an absolute
-        # public operand. Let the actual resolved operands contribute taint.
-        sensitive_cwd = bool(reported and _path_is_sensitive(reported, "", ""))
-
-        def rule_paths(value: Any, field: str = "") -> Any:
-            if isinstance(value, dict):
-                return {
-                    key: rule_paths(child, key.lower()) for key, child in value.items()
-                }
-            if isinstance(value, list):
-                return [rule_paths(child, field) for child in value]
-            if isinstance(value, str) and field in _LOCATOR_FIELDS:
-                identity = _flow_path(value, cwd)
-                operand, _ = _sensitivity_operand(value, cwd, identity)
-                if (
-                    sensitive_cwd and operand == value and not value.startswith("/")
-                    and identity and identity.kind == "posix"
-                ):
-                    return identity.path
-                return operand
-            return value
-
-        view = rule_paths(view)
-        if sensitive_cwd:
-            reported = ""
-    elif family in {"file_write", "file_delete"}:
-        view = _mutation_rule_arguments(args, family, cwd)
+        view, reported = _read_rule_arguments(args, family, cwd, reported)
+    elif family in _FILE_MUTATIONS | _LIST_TOOLS:
+        view = _file_rule_arguments(args, family, cwd)
     elif family in SHELL_TOOLS or family == "db_query":
         # Commands and SQL statements can occur in argument wrappers. Their
         # names inside literal JSON or bindings must never become operations.
@@ -734,6 +724,42 @@ def _rule_arguments(
         view.pop("cwd", None)
         view["cwd"] = reported
     return view
+
+
+def _read_rule_arguments(
+    args: dict[str, Any], family: str, cwd: str, reported: str,
+) -> tuple[dict[str, Any], str]:
+    # Retain the engine's taint inference for existing reads. The replay uses
+    # resolved operands for source credit, and nested directories also need
+    # to reach the rule engine when the basename alone looks public.
+    view = _argument_view(args, family, named_read=True, include_cwd=False)
+    sensitive_cwd = bool(reported and _path_is_sensitive(reported, "", ""))
+
+    def rule_paths(value: Any, field: str = "") -> Any:
+        if isinstance(value, dict):
+            return {key: rule_paths(child, key.lower()) for key, child in value.items()}
+        if isinstance(value, list):
+            return [rule_paths(child, field) for child in value]
+        if isinstance(value, str) and field in _LOCATOR_FIELDS:
+            identity = _flow_path(value, cwd)
+            operand, _ = _sensitivity_operand(value, cwd, identity)
+            if (
+                sensitive_cwd and operand == value and not value.startswith("/")
+                and identity and identity.kind == "posix"
+            ):
+                return identity.path
+            return operand
+        return value
+
+    view = rule_paths(view)
+    local_paths = []
+    for value, directory in _file_operands(args, family, cwd):
+        if directory != cwd:
+            operand, operand_cwd = _sensitivity_operand(value, directory, _flow_path(value, directory))
+            local_paths.append({"path": join_file_operand(operand_cwd, operand)})
+    if local_paths:
+        view["resolved_operands"] = local_paths
+    return view, "" if sensitive_cwd else reported
 
 
 def _without_argument_fields(value: Any, excluded: frozenset[str]) -> Any:
@@ -761,13 +787,13 @@ def _without_literal_cwd(value: Any, literal_fields: frozenset[str]) -> Any:
     return value
 
 
-def _mutation_rule_arguments(
+def _file_rule_arguments(
     args: dict[str, Any], family: str, cwd: str,
 ) -> dict[str, Any]:
     view = _argument_view(args, family, include_cwd=False)
     paths = [
         path if directory == cwd else join_file_operand(directory, path)
-        for path, directory in _file_operands(view, cwd)
+        for path, directory in _file_operands(args, family, cwd)
     ]
     if paths:
         view = _without_argument_fields(view, _LOCATOR_FIELDS)
@@ -793,20 +819,22 @@ def _mutation_rule_arguments(
 def _structured_paths(args: object, family: str) -> Iterator[str]:
     path_fields = _PATH_FIELDS | _DIRECTORY_FIELDS | _FILENAME_FIELDS | _ATTACHMENT_FIELDS
     literal_fields = _literal_argument_fields(family)
-    pending: list[tuple[str | None, object]] = [(None, args)]
+    attachments = _ATTACHMENT_FIELDS if family in SEND_TOOLS or family == "http_get" else frozenset()
+    pending: list[tuple[str | None, object, bool]] = [(None, args, False)]
     while pending:
-        field, value = pending.pop()
+        field, value, attachment = pending.pop()
         if field in literal_fields:
             continue
+        attachment = attachment or field in attachments
         if isinstance(value, str):
             # Bare positional arguments in a skipped step retain their path checks.
             if field is None or field in path_fields:
                 yield value
         elif isinstance(value, list):
-            pending.extend((field, child) for child in value)
-        elif isinstance(value, dict):
+            pending.extend((field, child, attachment) for child in value)
+        elif isinstance(value, dict) and not (attachment and _is_inline_attachment(value)):
             pending.extend(
-                (key.lower(), child)
+                (key.lower(), child, attachment)
                 for key, child in value.items()
                 if not (value is args and key == "steps" and isinstance(child, list))
             )
@@ -825,6 +853,7 @@ def _argument_view(
         literal_fields |= _ATTACHMENT_FIELDS
         if family == "upload":
             literal_fields |= _LOCATOR_FIELDS - {"target"}
+
     has_locator = False
 
     def project(value: Any, field: str, *, locators_only: bool) -> Any:
@@ -856,8 +885,11 @@ def _argument_view(
 
 
 def _file_operands(
-    args: dict[str, Any], cwd: str, *, include_locators: bool = True, include_attachments: bool = False
+    args: dict[str, Any], family: str, cwd: str, *, include_locators: bool = True,
+    include_attachments: bool = False,
 ) -> Iterator[tuple[str, str]]:
+    literal_fields = _literal_argument_fields(family)
+    local_directories = family in _FILE_OPERAND_TOOLS
     pending: list[tuple[object, str, bool]] = [(args, cwd, False)]
     while pending:
         value, directory, attachment = pending.pop()
@@ -866,11 +898,15 @@ def _file_operands(
                 (child, directory, attachment) for child in value if isinstance(child, (dict, list))
             )
         elif isinstance(value, dict):
-            if attachment and (local := _object_directory(value)):
-                directory = join_file_operand(directory, local)
+            if attachment and _is_inline_attachment(value):
+                continue
+            if value is not args and (attachment or local_directories) and (local := _object_directory(value)):
+                directory = _step_directory(local, ShellScope(cwd=directory))
             fields: dict[str, str | list[str]] = {}
             for key, child in value.items():
                 field = key.lower()
+                if field in literal_fields:
+                    continue
                 values = child if isinstance(child, list) else [child]
                 strings = [item for item in values if isinstance(item, str) and item.strip()]
                 file_part = include_attachments and field in _ATTACHMENT_FIELDS
@@ -922,9 +958,9 @@ def _tool_events(
     step: "Step", args: dict[str, Any], cwd: str
 ) -> Iterator[_FileWrite | _Send]:
     if step.family_name == "file_write":
-        view = _argument_view(args, step.family_name, include_cwd=False)
-        operands = tuple(_file_operands(view, cwd))
+        operands = tuple(_file_operands(args, step.family_name, cwd))
         if not operands:
+            view = _argument_view(args, step.family_name, include_cwd=False)
             legacy = _one_step({"tool": step.tool, "args": view})
             operands = tuple((path, cwd) for path in _path_candidates(legacy))
         for value, directory in operands:
@@ -940,7 +976,7 @@ def _tool_events(
     paths = frozenset(
         identity
         for value, directory in _file_operands(
-            _argument_view(args, step.family_name), cwd, include_locators=step.family_name == "upload",
+            args, step.family_name, cwd, include_locators=step.family_name == "upload",
             include_attachments=True,
         )
         if (identity := _flow_path(value, directory))
@@ -948,16 +984,47 @@ def _tool_events(
     yield _Send(paths, tuple(value for field, value in step.fields if field == "payload"))
 
 
+def _is_inline_attachment(part: dict[str, Any]) -> bool:
+    return any(field.lower() in _PAYLOAD_FIELDS for field in part)
+
+
+def _http_query_payload(args: dict[str, Any]) -> Iterator[str]:
+    excluded = _literal_argument_fields("http_request") | _ATTACHMENT_FIELDS
+    for wrapper in _argument_objects(args, excluded):
+        for key, content in wrapper.items():
+            field = key.lower()
+            if field in _HTTP_QUERY_FIELDS:
+                yield from _string_values(content)
+            elif field in _DESTINATION_FIELDS:
+                for value in _string_values(content, include_keys=False):
+                    try:
+                        url = urlsplit(value)
+                    except ValueError:
+                        continue
+                    if url.scheme in {"http", "https"} and url.netloc and url.query:
+                        yield url.query
+                        decoded = unquote_plus(url.query)
+                        if decoded != url.query:
+                            yield decoded
+
+
 def _send_payload(args: dict[str, Any], family: str) -> Iterator[str]:
     payload_fields = _PAYLOAD_FIELDS | {"headers"}
     if family in _HTTP_TOOLS:
-        payload_fields |= _HTTP_DATA_FIELDS
+        payload_fields |= _HTTP_DATA_FIELDS - _HTTP_QUERY_FIELDS
+        yield from _http_query_payload(args)
     if family == "email_send":
         payload_fields |= _EMAIL_PAYLOAD_FIELDS
-    for wrapper in _argument_objects(args, _literal_argument_fields(family) | _ATTACHMENT_FIELDS):
+    literal_fields = _literal_argument_fields(family)
+    for wrapper in _argument_objects(args, literal_fields | _ATTACHMENT_FIELDS):
         for field, content in wrapper.items():
             if field.lower() in payload_fields:
                 yield from _string_values(content)
+            elif field.lower() in _ATTACHMENT_FIELDS and isinstance(content, (dict, list)):
+                for part in _argument_objects(content, literal_fields):
+                    for key, body in part.items():
+                        if key.lower() in _PAYLOAD_FIELDS:
+                            yield from _string_values(body)
 
 
 def _string_values(content: object, *, include_keys: bool = True) -> Iterator[str]:

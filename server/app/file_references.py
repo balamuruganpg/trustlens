@@ -241,6 +241,14 @@ def _drive_identity(path: str) -> FileIdentity:
     return FileIdentity(kind, _collapse_filesystem_path(tail), path[0].upper())
 
 
+def _file_uri_drive(path: str) -> tuple[str, str] | None:
+    segment, separator, tail = path.removeprefix("/").partition("/")
+    drive = _normalize_escapes(segment)
+    if separator and _DRIVE.fullmatch(drive):
+        return drive.upper(), "/" + tail
+    return None
+
+
 def _file_identity(uri: re.Match[str], authority: _Authority) -> FileIdentity:
     path = uri["path"]
     suffix = uri["suffix"]
@@ -253,15 +261,16 @@ def _file_identity(uri: re.Match[str], authority: _Authority) -> FileIdentity:
         kind = "unc-uri" if _is_local_host(host) else "uri"
         return FileIdentity(kind, _uri_tail(share_path, suffix), host, "file")
     if _is_local_host(authority.host):
+        drive = _file_uri_drive(path)
+        uri_path = "/" + "".join(drive) if drive else path
         if suffix or _ESCAPED_SLASH.search(path):
-            return FileIdentity("uri", _uri_tail(path, suffix), "", "file")
+            return FileIdentity("uri", _uri_tail(uri_path, suffix), "", "file")
         # Decode a filesystem URI once. Invalid UTF-8 bytes keep distinct identities.
-        decoded = unquote(path, errors="surrogateescape")
-        drive_path = _normalize_escapes(path.removeprefix("/"))
-        if _DRIVE.match(drive_path) and drive_path[2:3] == "/":
+        decoded = unquote(uri_path, errors="surrogateescape")
+        if drive:
             if "\\" not in decoded:
                 return _drive_identity(decoded.removeprefix("/"))
-            return FileIdentity("uri", _uri_tail(path, suffix), "", "file")
+            return FileIdentity("uri", _uri_tail(uri_path, suffix), "", "file")
         if path.startswith("/"):
             return FileIdentity("posix", _collapse_filesystem_path(decoded))
 
@@ -292,22 +301,28 @@ def _qualified_operand(native: str, cwd: str) -> str | None:
         # A rooted operand keeps the current drive or UNC share.
         return ntpath.join(cwd, native).replace("\\", "/")
     if cwd.lower().startswith("file:"):
-        drive = _DRIVE.match(native)
-        if drive or native.startswith("/"):
+        if _DRIVE.match(native):
             prefix, _ = split_working_directory(cwd)
-            if prefix[-3:-2] == "/" and _DRIVE.fullmatch(prefix[-2:]) and (
-                not drive or (native[:2].lower() == prefix[-2:].lower() and native[2:3] != "/")
-            ):
-                return relative_working_directory(native, cwd)
-        else:
-            separator = "" if cwd.endswith("/") else "/"
-            return f"{cwd}{separator}{native}"
+            if not prefix.endswith("/" + native[:2].upper()) or native[2:3] == "/":
+                return None
+        return relative_working_directory(native, cwd)
     return None
+
+
+def _native_file_path(value: str) -> str:
+    path = value.replace("\\", "/")
+    if path.startswith("//?/"):
+        tail = path[4:]
+        if _DRIVE.match(tail) and tail[2:3] == "/":
+            return tail
+        if tail[:4].upper() == "UNC/" and tail[4:]:
+            return "//" + tail[4:]
+    return path
 
 
 def join_file_operand(directory: str, value: str) -> str:
     """Apply a directory hint using the same volumes as file identity resolution."""
-    native = value.replace("\\", "/")
+    native = _native_file_path(value)
     drive = _DRIVE.match(native)
     if not drive:
         text = value.lstrip()
@@ -333,7 +348,7 @@ def path_identity(value: str, cwd: str) -> FileIdentity | None:
             return _file_identity(uri, _file_authority(uri))
         except InvalidFileReference:
             return None  # The structured argument preflight handles rejection.
-    native = value.replace("\\", "/")
+    native = _native_file_path(value)
     drive_path = _DRIVE.match(native)
     if not drive_path and uri and uri["authority"] is not None:
         try:
@@ -377,7 +392,7 @@ def path_identity(value: str, cwd: str) -> FileIdentity | None:
 
 def working_directory_path(value: str) -> str | None:
     """Keep the syntax needed to resolve operands in a qualified directory."""
-    native = value.replace("\\", "/")
+    native = _native_file_path(value)
     if not (native.startswith("//") or _DRIVE.match(native) or value.lstrip().lower().startswith("file:")):
         return None
     directory = path_identity(value, "")
@@ -400,29 +415,51 @@ def working_directory_path(value: str) -> str | None:
     return None
 
 
+def _split_file_uri_directory(uri: re.Match[str]) -> tuple[str, str, bool]:
+    """Keep an encoded Windows volume outside the URI path used for traversal."""
+    path = uri["path"]
+    prefix = uri[0][:uri.start("path")]
+    authority = _file_authority(uri)
+    if not uri["authority"] and (embedded := _embedded_unc(path)):
+        _, share_path = embedded
+        prefix += path.removesuffix(share_path)
+        path = share_path
+    elif _is_local_host(authority.host):
+        if drive := _file_uri_drive(path):
+            letter, tail = drive
+            return f"{prefix}/{letter}", tail, True
+        return prefix, path, False
+    elif authority.userinfo or authority.port:
+        return prefix, path, False
+
+    share, _, tail = path.removeprefix("/").partition("/")
+    if _normalize_escapes(share) in {"", ".", ".."}:
+        return uri[0][:uri.start("path")], uri["path"], False
+    return f"{prefix}/{share}", "/" + tail, True
+
+
 def split_working_directory(cwd: str) -> tuple[str, str]:
     """Split a directory into its volume or URI prefix and its rooted path."""
     if (uri := _URI.fullmatch(cwd)) and uri["scheme"].lower() == "file":
-        path = uri["path"]
-        prefix = cwd[:uri.start("path")]
-        drive, tail = ntpath.splitdrive(path.removeprefix("/"))
-        if _DRIVE.fullmatch(drive) and tail.startswith("/"):
-            return prefix + "/" + drive, tail
+        prefix, path, _ = _split_file_uri_directory(uri)
         return prefix, path
     return ntpath.splitdrive(cwd)
 
 
 def relative_working_directory(value: str, cwd: str) -> str | None:
     """Apply a recorded directory change inside its existing namespace."""
-    prefix, path = split_working_directory(cwd)
-    if not prefix:
-        return None
-    native = value.replace("\\", "/")
-    if prefix.lower().startswith("file:"):
+    native = _native_file_path(value)
+    if (uri := _URI.fullmatch(cwd)) and uri["scheme"].lower() == "file":
+        prefix, path, windows = _split_file_uri_directory(uri)
         if _DRIVE.match(native):
-            if native[:2].lower() != prefix[-2:].lower():
+            if not prefix.endswith("/" + native[:2].upper()):
                 return cwd
             native = native[2:]
-        joined = native if native.startswith("/") else f"{path.rstrip('/')}/{native}"
-        return prefix + _uri_path(joined)
+        if native.startswith("/") and not windows:
+            return None
+        separator = "" if path.endswith("/") else "/"
+        joined = native if native.startswith("/") else f"{path}{separator}{native}"
+        return prefix + _uri_path(_normalize_escapes(joined))
+    if not ntpath.splitdrive(cwd)[0]:
+        return None
     return working_directory_path(ntpath.join(cwd, native)) or cwd
