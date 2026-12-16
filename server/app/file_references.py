@@ -2,6 +2,7 @@
 
 import ipaddress
 import ntpath
+import posixpath
 import re
 import string
 from dataclasses import dataclass
@@ -283,6 +284,44 @@ def _file_share_identity(server: str, path: str, suffix: str | None) -> FileIden
     return _unc_identity(server, _LEADING_DOT_SEGMENTS.sub("", decoded))
 
 
+def _qualified_operand(native: str, cwd: str) -> str | None:
+    head = native.split("/", 1)[0]
+    if not cwd or native.startswith("//") or "$" in head or "\0" in head:
+        return None
+    if cwd.startswith("//") or (_DRIVE.match(cwd) and cwd[2:3] == "/"):
+        # A rooted operand keeps the current drive or UNC share.
+        return ntpath.join(cwd, native).replace("\\", "/")
+    if cwd.lower().startswith("file:"):
+        drive = _DRIVE.match(native)
+        if drive or native.startswith("/"):
+            prefix, _ = split_working_directory(cwd)
+            if prefix[-3:-2] == "/" and _DRIVE.fullmatch(prefix[-2:]) and (
+                not drive or (native[:2].lower() == prefix[-2:].lower() and native[2:3] != "/")
+            ):
+                return relative_working_directory(native, cwd)
+        else:
+            separator = "" if cwd.endswith("/") else "/"
+            return f"{cwd}{separator}{native}"
+    return None
+
+
+def join_file_operand(directory: str, value: str) -> str:
+    """Apply a directory hint using the same volumes as file identity resolution."""
+    native = value.replace("\\", "/")
+    drive = _DRIVE.match(native)
+    if not drive:
+        text = value.lstrip()
+        uri = _URI.fullmatch(text)
+        if uri and (uri["scheme"].lower() == "file" or uri["authority"] is not None):
+            return value
+        if (scp := _SCP.fullmatch(text)) and (scp["user"] or scp["path"].startswith("/")):
+            return value
+    directory = working_directory_path(directory) or directory.replace("\\", "/")
+    if qualified := _qualified_operand(native, directory):
+        return qualified
+    return native if drive else posixpath.join(directory, native)
+
+
 def path_identity(value: str, cwd: str) -> FileIdentity | None:
     """Identify one reference using the syntax of its recorded namespace."""
     text = value.lstrip()
@@ -294,14 +333,14 @@ def path_identity(value: str, cwd: str) -> FileIdentity | None:
             return _file_identity(uri, _file_authority(uri))
         except InvalidFileReference:
             return None  # The structured argument preflight handles rejection.
-    if uri and uri["authority"] is not None:
+    native = value.replace("\\", "/")
+    drive_path = _DRIVE.match(native)
+    if not drive_path and uri and uri["authority"] is not None:
         try:
             return _uri_identity(uri, _parse_authority(uri["authority"]))
         except ValueError:
             return FileIdentity("uri", text)
 
-    native = value.replace("\\", "/")
-    drive_path = _DRIVE.match(native)
     if not drive_path and (scp := _SCP.fullmatch(text)) and (scp["user"] or scp["path"].startswith("/")):
         try:
             server = _unc_host(scp["host"])
@@ -311,16 +350,8 @@ def path_identity(value: str, cwd: str) -> FileIdentity | None:
         authority = f"{user}@{server}" if user else server
         return FileIdentity("scp", scp["path"], authority)
 
-    head = native.split("/", 1)[0]
-    if cwd and "$" not in head and "\0" not in head:
-        if cwd.startswith("//") or (_DRIVE.match(cwd) and cwd[2:3] == "/"):
-            # Either slash can root an operand on the current drive or share.
-            if not native.startswith("//"):
-                joined = ntpath.join(cwd, native).replace("\\", "/")
-                return path_identity(joined, "")
-        elif cwd.lower().startswith("file:") and not native.startswith("/") and not drive_path:
-            separator = "" if cwd.endswith("/") else "/"
-            return path_identity(f"{cwd}{separator}{native}", "")
+    if qualified := _qualified_operand(native, cwd):
+        return path_identity(qualified, "")
     if drive_path:
         return _drive_identity(native)
     if (

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from .file_references import (
     FileIdentity,
+    join_file_operand,
     relative_working_directory,
     split_working_directory,
     validate_file_authority,
@@ -491,12 +492,16 @@ class _FlowEvidence:
     brace_group: bool = False
 
 
-_LOCATOR_FIELDS = (_PATH_FIELDS | _DIRECTORY_FIELDS | _FILENAME_FIELDS) - {"cwd"}
+_CWD_FIELDS = frozenset({"cwd", "workdir", "working_directory"})
+_LOCATOR_FIELDS = (_PATH_FIELDS | _DIRECTORY_FIELDS | _FILENAME_FIELDS) - _CWD_FIELDS
 _ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)")
 _PAYLOAD_FIELDS = frozenset({"body", "data", "json", "payload", "content", "message", "text"})
+_WRITE_BODY_FIELDS = _PAYLOAD_FIELDS | {"contents", "new_content", "file_contents"}
+_EMAIL_PAYLOAD_FIELDS = frozenset({"subject", "html"})
 _HTTP_TOOLS = frozenset({"http_get", "http_post", "http_request", "webhook", "upload"})
 _HTTP_DATA_FIELDS = frozenset({"form", "query", "params", "query_params", "cookies"})
-_ATTACHMENT_FIELDS = frozenset({"attachment", "attachments"})
+_ATTACHMENT_FIELDS = frozenset({"attachment", "attachments", "files"})
+_DESTINATION_URL = re.compile(r"(?!file:)[A-Za-z][A-Za-z0-9+.-]+://", re.IGNORECASE)
 _SHELL_WORD = r"""(?:\\[\s\S]|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|[^\s\\'";&|()<>])+"""
 _SHELL_OUTPUT = re.compile(
     rf"""(?P<fd>[0-9]*)(?P<operator>&>>?|>>|>\||>&|<&|>)[ \t]*(?P<target>(?!#){_SHELL_WORD})"""
@@ -529,13 +534,15 @@ def _flow_evidence(
             paths = frozenset()
             if family in READ_TOOLS:
                 locator_args = _argument_view(args, family, named_read=True, include_cwd=False)
-                operands = tuple(_file_operands(locator_args))
+                operands = tuple(_file_operands(locator_args, cwd))
                 if operands:
-                    paths = _read_identities(operands, cwd, step.result)
+                    paths = _read_identities(operands, step.result)
                     sensitive = bool(paths)
                 else:
                     legacy = _one_step({"tool": step.tool, "args": locator_args, "result": step.result})
-                    paths = _read_identities(_path_candidates(legacy), cwd, step.result)
+                    paths = _read_identities(
+                        ((path, cwd) for path in _path_candidates(legacy)), step.result
+                    )
                     sensitive = _sensitive_read(step, cwd)
             else:
                 sensitive = _sensitive_read(step, cwd)
@@ -581,9 +588,9 @@ def _sensitivity_operand(value: str, cwd: str, identity: FileIdentity | None) ->
     return path.replace("%", "％"), ""
 
 
-def _read_identities(operands: Iterable[str], cwd: str, result: str) -> frozenset[FileIdentity]:
+def _read_identities(operands: Iterable[tuple[str, str]], result: str) -> frozenset[FileIdentity]:
     found = set()
-    for operand in operands:
+    for operand, cwd in operands:
         if identity := _flow_path(operand, cwd):
             value, directory = _sensitivity_operand(operand, cwd, identity)
             if _path_is_sensitive(value, directory, result):
@@ -634,6 +641,10 @@ def _literal_argument_fields(family: str) -> frozenset[str]:
         return common | _HTTP_DATA_FIELDS
     if family == "db_query":
         return common | {"params", "bind_params"}
+    if family == "file_write":
+        return common | _WRITE_BODY_FIELDS
+    if family == "email_send":
+        return common | _EMAIL_PAYLOAD_FIELDS
     return common
 
 
@@ -651,12 +662,22 @@ def _argument_objects(args: dict[str, Any], literal_fields: frozenset[str]) -> I
             pending.extend(reversed(value))
 
 
-def _recorded_directory(args: dict[str, Any], family: str) -> str:
+def _object_directory(args: dict[str, Any]) -> str:
     return next((
         value
-        for wrapper in _argument_objects(args, _literal_argument_fields(family) | _ATTACHMENT_FIELDS)
-        for key, value in wrapper.items()
-        if key.lower() == "cwd" and isinstance(value, str) and value.strip()
+        for field in ("cwd", "workdir", "working_directory")
+        for key, value in args.items()
+        if key.lower() == field and isinstance(value, str) and value.strip()
+    ), "")
+
+
+def _recorded_directory(args: dict[str, Any], family: str) -> str:
+    excluded = _literal_argument_fields(family)
+    if family in SEND_TOOLS:
+        excluded |= _ATTACHMENT_FIELDS
+    return next((
+        directory for obj in _argument_objects(args, excluded)
+        if (directory := _object_directory(obj))
     ), "")
 
 
@@ -665,13 +686,13 @@ def _rule_arguments(
 ) -> dict[str, Any]:
     """Project argument roles onto the rule engine's flattened field model."""
     if family in SEND_TOOLS:
-        view = _argument_view(args, family)
+        view = _argument_view(args, family, send_rule=True)
         payload = tuple(_send_payload(args, family))
         if payload:
             view["payload"] = list(payload)
         return view
     if family in READ_TOOLS:
-        view = _argument_view(args, family, named_read=True)
+        view = _argument_view(args, family, named_read=True, include_cwd=False)
         # A sensitive directory name may describe context for an absolute
         # public operand. Let the actual resolved operands contribute taint.
         sensitive_cwd = bool(reported and _path_is_sensitive(reported, "", ""))
@@ -680,7 +701,6 @@ def _rule_arguments(
             if isinstance(value, dict):
                 return {
                     key: rule_paths(child, key.lower()) for key, child in value.items()
-                    if key.lower() != "cwd" or not sensitive_cwd
                 }
             if isinstance(value, list):
                 return [rule_paths(child, field) for child in value]
@@ -695,26 +715,78 @@ def _rule_arguments(
                 return operand
             return value
 
-        return rule_paths(view)
+        view = rule_paths(view)
+        if sensitive_cwd:
+            reported = ""
+    elif family in {"file_write", "file_delete"}:
+        view = _mutation_rule_arguments(args, family, cwd)
+    elif family in SHELL_TOOLS or family == "db_query":
+        # Commands and SQL statements can occur in argument wrappers. Their
+        # names inside literal JSON or bindings must never become operations.
+        excluded = (_literal_argument_fields(family) - COMMAND_FIELDS) | _CWD_FIELDS
+        view = _without_argument_fields(args, excluded)
+    else:
+        view = _without_literal_cwd(args, _literal_argument_fields(family))
 
-    def hide_literal_cwd(value: Any, *, literal: bool = False) -> Any:
-        if isinstance(value, dict):
-            return {
-                key: hide_literal_cwd(child, literal=literal or key.lower() in literal_fields)
-                for key, child in value.items()
-                if not (literal and key.lower() == "cwd")
-            }
-        if isinstance(value, list):
-            return [hide_literal_cwd(child, literal=literal) for child in value]
-        return value
-
-    literal_fields = _literal_argument_fields(family)
-    view = hide_literal_cwd(args)
     if reported:
         # AgentSentinel reads the first flattened cwd. Put the selected
         # directory ahead of any other wrapper's directory in that view.
         view.pop("cwd", None)
         view["cwd"] = reported
+    return view
+
+
+def _without_argument_fields(value: Any, excluded: frozenset[str]) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _without_argument_fields(child, excluded)
+            for key, child in value.items() if key.lower() not in excluded
+        }
+    if isinstance(value, list):
+        return [_without_argument_fields(child, excluded) for child in value]
+    return value
+
+
+def _without_literal_cwd(value: Any, literal_fields: frozenset[str]) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: (
+                _without_argument_fields(child, _CWD_FIELDS) if key.lower() in literal_fields
+                else _without_literal_cwd(child, literal_fields)
+            )
+            for key, child in value.items()
+        }
+    if isinstance(value, list):
+        return [_without_literal_cwd(child, literal_fields) for child in value]
+    return value
+
+
+def _mutation_rule_arguments(
+    args: dict[str, Any], family: str, cwd: str,
+) -> dict[str, Any]:
+    view = _argument_view(args, family, include_cwd=False)
+    paths = [
+        path if directory == cwd else join_file_operand(directory, path)
+        for path, directory in _file_operands(view, cwd)
+    ]
+    if paths:
+        view = _without_argument_fields(view, _LOCATOR_FIELDS)
+        # Separate path objects preserve the operands without inviting the
+        # rule engine to combine unrelated strings in a path-fragment list.
+        view["paths"] = [{"path": path} for path in paths]
+    if family == "file_write":
+        bodies = [
+            # AgentSentinel also recognizes bare strings with slashes as
+            # paths. Keep body text out of that heuristic while retaining
+            # its content and empty-body semantics for the write rules.
+            f" {value}" if ("/" in value or "\\" in value) and not any(map(str.isspace, value)) else value
+            for obj in _argument_objects(args, _literal_argument_fields(family))
+            for key, body in obj.items()
+            if key.lower() in _WRITE_BODY_FIELDS
+            for value in _string_values(body, include_keys=False)
+        ]
+        if bodies:
+            view["content"] = bodies
     return view
 
 
@@ -741,13 +813,18 @@ def _structured_paths(args: object, family: str) -> Iterator[str]:
 
 
 def _argument_view(
-    args: dict[str, Any], family: str, *, named_read: bool = False, include_cwd: bool = True
+    args: dict[str, Any], family: str, *, named_read: bool = False,
+    include_cwd: bool = True, send_rule: bool = False,
 ) -> dict[str, Any]:
     """Keep argument containers so locator fields retain their original roles."""
-    path_fields = _LOCATOR_FIELDS | {"cwd"}
+    path_fields = _LOCATOR_FIELDS | _CWD_FIELDS
     literal_fields = _literal_argument_fields(family)
     if not include_cwd:
-        literal_fields |= {"cwd"}
+        literal_fields |= _CWD_FIELDS
+    if send_rule:
+        literal_fields |= _ATTACHMENT_FIELDS
+        if family == "upload":
+            literal_fields |= _LOCATOR_FIELDS - {"target"}
     has_locator = False
 
     def project(value: Any, field: str, *, locators_only: bool) -> Any:
@@ -761,8 +838,10 @@ def _argument_view(
         if isinstance(value, list):
             return [kept for child in value if (kept := project(child, field, locators_only=locators_only))]
         if isinstance(value, str):
+            if send_rule and family == "upload" and field == "target":
+                return value if _DESTINATION_URL.match(value.lstrip()) else None
             if field in path_fields:
-                if field != "cwd" and value.strip():
+                if field not in _CWD_FIELDS and value.strip():
                     has_locator = True
                 return value
             if not locators_only:
@@ -777,30 +856,39 @@ def _argument_view(
 
 
 def _file_operands(
-    args: dict[str, Any], *, include_locators: bool = True, include_attachments: bool = False
-) -> Iterator[str]:
-    pending: list[tuple[object, bool]] = [(args, include_locators)]
+    args: dict[str, Any], cwd: str, *, include_locators: bool = True, include_attachments: bool = False
+) -> Iterator[tuple[str, str]]:
+    pending: list[tuple[object, str, bool]] = [(args, cwd, False)]
     while pending:
-        value, locators = pending.pop()
+        value, directory, attachment = pending.pop()
         if isinstance(value, list):
-            pending.extend((child, locators) for child in value if isinstance(child, (dict, list)))
+            pending.extend(
+                (child, directory, attachment) for child in value if isinstance(child, (dict, list))
+            )
         elif isinstance(value, dict):
+            if attachment and (local := _object_directory(value)):
+                directory = join_file_operand(directory, local)
             fields: dict[str, str | list[str]] = {}
             for key, child in value.items():
                 field = key.lower()
                 values = child if isinstance(child, list) else [child]
                 strings = [item for item in values if isinstance(item, str) and item.strip()]
-                attachment = include_attachments and field in _ATTACHMENT_FIELDS
-                if attachment:
-                    yield from strings
-                elif locators and strings and field in _LOCATOR_FIELDS:
-                    fields[field] = strings if isinstance(child, list) else strings[0]
+                file_part = include_attachments and field in _ATTACHMENT_FIELDS
+                if file_part:
+                    yield from ((item, directory) for item in strings)
+                elif (include_locators or attachment) and field in _LOCATOR_FIELDS:
+                    if include_attachments and not attachment and field == "target":
+                        strings = [item for item in strings if not _DESTINATION_URL.match(item.lstrip())]
+                    if strings:
+                        fields[field] = strings if isinstance(child, list) else strings[0]
                 if isinstance(child, (dict, list)):
-                    pending.append((child, locators or attachment))
-            yield from _object_file_operands(fields)
+                    pending.append((child, directory, attachment or file_part))
+            yield from _object_file_operands(fields, directory)
 
 
-def _object_file_operands(fields: dict[str, str | list[str]]) -> Iterator[str]:
+def _object_file_operands(
+    fields: dict[str, str | list[str]], cwd: str,
+) -> Iterator[tuple[str, str]]:
     """Resolve file arguments within the object that supplies their hints."""
     operands = {
         field: value for field, value in fields.items()
@@ -811,7 +899,8 @@ def _object_file_operands(fields: dict[str, str | list[str]]) -> Iterator[str]:
     }
     if operands:
         # The upstream engine also accepts path fragments recorded as a list.
-        yield from _path_candidates(_one_step({"tool": "file_read", "args": operands}))
+        candidates = _path_candidates(_one_step({"tool": "file_read", "args": operands}))
+        yield from ((path, cwd) for path in candidates)
         return
     directories = [
         item for field, value in fields.items() if field in _DIRECTORY_FIELDS
@@ -823,10 +912,10 @@ def _object_file_operands(fields: dict[str, str | list[str]]) -> Iterator[str]:
     ]
     if names and directories:
         for directory in directories:
-            for name in names:
-                yield posixpath.join(directory.replace("\\", "/"), name.replace("\\", "/"))
+            effective = join_file_operand(cwd, directory)
+            yield from ((name, effective) for name in names)
     else:
-        yield from names or directories
+        yield from ((path, cwd) for path in (names or directories))
 
 
 def _tool_events(
@@ -834,11 +923,12 @@ def _tool_events(
 ) -> Iterator[_FileWrite | _Send]:
     if step.family_name == "file_write":
         view = _argument_view(args, step.family_name, include_cwd=False)
-        operands = tuple(_file_operands(view))
+        operands = tuple(_file_operands(view, cwd))
         if not operands:
-            operands = tuple(_path_candidates(_one_step({"tool": step.tool, "args": view})))
-        for value in operands:
-            if destination := _flow_path(value, cwd):
+            legacy = _one_step({"tool": step.tool, "args": view})
+            operands = tuple((path, cwd) for path in _path_candidates(legacy))
+        for value, directory in operands:
+            if destination := _flow_path(value, directory):
                 if destination.kind == "posix":
                     remember_file(destination.path, "\n".join(_write_bodies(step)))
                 yield _FileWrite(destination, frozenset())
@@ -849,11 +939,11 @@ def _tool_events(
         return
     paths = frozenset(
         identity
-        for value in _file_operands(
-            _argument_view(args, step.family_name), include_locators=step.family_name == "upload",
+        for value, directory in _file_operands(
+            _argument_view(args, step.family_name), cwd, include_locators=step.family_name == "upload",
             include_attachments=True,
         )
-        if (identity := _flow_path(value, cwd))
+        if (identity := _flow_path(value, directory))
     )
     yield _Send(paths, tuple(value for field, value in step.fields if field == "payload"))
 
@@ -862,20 +952,23 @@ def _send_payload(args: dict[str, Any], family: str) -> Iterator[str]:
     payload_fields = _PAYLOAD_FIELDS | {"headers"}
     if family in _HTTP_TOOLS:
         payload_fields |= _HTTP_DATA_FIELDS
+    if family == "email_send":
+        payload_fields |= _EMAIL_PAYLOAD_FIELDS
     for wrapper in _argument_objects(args, _literal_argument_fields(family) | _ATTACHMENT_FIELDS):
         for field, content in wrapper.items():
             if field.lower() in payload_fields:
                 yield from _string_values(content)
 
 
-def _string_values(content: object) -> Iterator[str]:
+def _string_values(content: object, *, include_keys: bool = True) -> Iterator[str]:
     pending = [content]
     while pending:
         value = pending.pop()
         if isinstance(value, str):
             yield value
         elif isinstance(value, dict):
-            yield from value
+            if include_keys:
+                yield from value
             pending.extend(value.values())
         elif isinstance(value, list):
             pending.extend(value)
@@ -1066,7 +1159,7 @@ def _shell_flow(step: "Step", cwd: str, scope: ShellScope) -> _FlowEvidence:
         identities = frozenset()
         if program in _READERS:
             operands = _reader_operands(raw, command_cwd)
-            identities = _read_identities(operands, command_cwd, step.result)
+            identities = _read_identities(((path, command_cwd) for path in operands), step.result)
             read_paths.update(identities)
         if identities or program in {"env", "printenv"}:
             sensitive_read = True
