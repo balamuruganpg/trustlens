@@ -900,7 +900,7 @@ def _argument_view(
 
 def _file_operands(
     args: dict[str, Any], family: str, cwd: str, *, include_locators: bool = True,
-    include_attachments: bool = False,
+    include_attachments: bool = False, _presence_only: bool = False,
 ) -> Iterator[tuple[str, str]]:
     literal_fields = _literal_argument_fields(family)
     local_directories = include_attachments or family in _FILE_OPERAND_TOOLS
@@ -918,6 +918,7 @@ def _file_operands(
                 directory = _step_directory(local, ShellScope(cwd=directory))
             fields: dict[str, str | list[str]] = {}
             explicit_files = False
+            structured_files = []
             for key, child in value.items():
                 field = key.lower()
                 if field in literal_fields:
@@ -927,8 +928,10 @@ def _file_operands(
                 file_part = include_attachments and field in _ATTACHMENT_FIELDS
                 if file_part:
                     yield from ((item, directory) for item in strings)
-                    if field == "files" and strings:
-                        explicit_files = True
+                    if field == "files":
+                        explicit_files |= bool(strings)
+                        if isinstance(child, (dict, list)):
+                            structured_files.append(child)
                 elif (include_locators or attachment) and field in _LOCATOR_FIELDS:
                     if include_attachments and not attachment and field == "target":
                         strings = [item for item in strings if not _DESTINATION_URL.match(item.lstrip())]
@@ -939,6 +942,17 @@ def _file_operands(
                         child, directory, attachment or file_part,
                         field == "attachment" if file_part else attachment,
                     ))
+            if structured_files and fields and not explicit_files and not _presence_only:
+                # Probe using the same attachment roles and local directories as
+                # normal traversal. A presence probe can keep fallback hints:
+                # any explicit file that replaces a hint also supplies an operand.
+                explicit_files = any(
+                    next(_file_operands(
+                        {"files": child}, family, directory,
+                        include_locators=False, include_attachments=True, _presence_only=True,
+                    ), None) is not None
+                    for child in structured_files
+                )
             yield from _object_file_operands(fields, directory, explicit_files=explicit_files)
 
 
@@ -1011,14 +1025,18 @@ def _tool_events(
 def _is_inline_attachment(part: dict[str, Any], family: str, *, part_boundary: bool = False) -> bool:
     if any(field.lower() in _PAYLOAD_FIELDS for field in part):
         return True
+    literal_fields = _literal_argument_fields(family)
     # Singular attachments, list items and named map entries supply a part
     # boundary even when the locator and content have separate wrappers.
     # A direct plural object can likewise contain one metadata/part record.
     # Keep other nested entries independent when the object is a named map.
     if not part_boundary:
-        wrappers = {key.lower() for key, value in part.items() if isinstance(value, (dict, list))}
+        wrappers = {
+            key.lower() for key, value in part.items()
+            if isinstance(value, (dict, list)) and key.lower() not in literal_fields
+        }
         part_boundary = wrappers == {"metadata", "part"}
-    literal_fields = _literal_argument_fields(family) | _ATTACHMENT_FIELDS
+    literal_fields |= _ATTACHMENT_FIELDS
     locator_objects = _argument_objects(part, literal_fields) if part_boundary else (part,)
     if not any(
         field.lower() in _LOCATOR_FIELDS and any(
