@@ -458,9 +458,9 @@ def relative_working_directory(value: str, cwd: str) -> str | None:
         if native.startswith("/") and not windows:
             return None
         if windows:
-            # The appended operand is native Windows text. Escape its literal
-            # percent signs before URI normalization of the combined path.
-            native = native.replace("%", "%25")
+            # The appended operand is native Windows text. Escape literal
+            # percent signs and fragment delimiters before URI normalization.
+            native = native.replace("%", "%25").replace("#", "%23")
         separator = "" if path.endswith("/") else "/"
         joined = native if native.startswith("/") else f"{path}{separator}{native}"
         return prefix + _uri_path(_normalize_escapes(joined))

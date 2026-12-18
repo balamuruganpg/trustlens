@@ -507,7 +507,7 @@ _ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)"
 _PAYLOAD_FIELDS = frozenset({"body", "data", "json", "payload", "content", "message", "text"})
 _WRITE_BODY_FIELDS = _PAYLOAD_FIELDS | {
     "contents", "new_content", "newcontent", "file_contents", "filecontents",
-    "value", "source", "src", "input", "code",
+    "value", "source", "src", "input", "code", "replacement",
 }
 _EMAIL_PAYLOAD_FIELDS = frozenset({"subject", "html"})
 _HTTP_TOOLS = frozenset({"http_get", "http_post", "http_request", "webhook", "upload"})
@@ -829,7 +829,12 @@ def _structured_paths(args: object, family: str) -> Iterator[str]:
             if field is None or field in path_fields:
                 yield value
         elif isinstance(value, list):
-            pending.extend((field, child, attachment) for child in value)
+            pending.extend(
+                (field, child, attachment) for child in value
+                if not (attachment and isinstance(child, dict) and _is_inline_attachment(
+                    child, family, list_item=True,
+                ))
+            )
         elif isinstance(value, dict) and not (attachment and _is_inline_attachment(value, family)):
             pending.extend(
                 (key.lower(), child, attachment)
@@ -894,6 +899,9 @@ def _file_operands(
         if isinstance(value, list):
             pending.extend(
                 (child, directory, attachment) for child in value if isinstance(child, (dict, list))
+                and not (attachment and isinstance(child, dict) and _is_inline_attachment(
+                    child, family, list_item=True,
+                ))
             )
         elif isinstance(value, dict):
             if attachment and _is_inline_attachment(value, family):
@@ -924,22 +932,31 @@ def _object_file_operands(
     fields: dict[str, str | list[str]], cwd: str,
 ) -> Iterator[tuple[str, str]]:
     """Resolve file arguments within the object that supplies their hints."""
-    operands = {
-        field: value for field, value in fields.items()
-        if field not in _DIRECTORY_FIELDS
-        and (field not in _FILENAME_FIELDS or (
-            field in _PATH_FIELDS and (isinstance(value, list) or "/" in value or "\\" in value)
-        ))
-    }
+    directories = [
+        item for field, value in fields.items() if field in _DIRECTORY_FIELDS
+        for item in ([value] if isinstance(value, str) else value)
+    ]
+    operands: dict[str, str | list[str]] = {}
+    for field, value in fields.items():
+        if field in _DIRECTORY_FIELDS:
+            continue
+        if field in _FILENAME_FIELDS:
+            if field not in _PATH_FIELDS:
+                continue
+            if isinstance(value, str):
+                if "/" not in value and "\\" not in value:
+                    continue
+                if directories:
+                    identity = _flow_path(value, "")
+                    if identity is None or (identity.kind == "posix" and not identity.path.startswith("/")):
+                        # A relative filename can contain subdirectories and still use its hint.
+                        continue
+        operands[field] = value
     if operands:
         # The upstream engine also accepts path fragments recorded as a list.
         candidates = _path_candidates(_one_step({"tool": "file_read", "args": operands}))
         yield from ((path, cwd) for path in candidates)
         return
-    directories = [
-        item for field, value in fields.items() if field in _DIRECTORY_FIELDS
-        for item in ([value] if isinstance(value, str) else value)
-    ]
     names = [
         item for field, value in fields.items() if field in _FILENAME_FIELDS
         for item in ([value] if isinstance(value, str) else value)
@@ -982,21 +999,24 @@ def _tool_events(
     yield _Send(paths, tuple(value for field, value in step.fields if field == "payload"))
 
 
-def _is_inline_attachment(part: dict[str, Any], family: str) -> bool:
+def _is_inline_attachment(part: dict[str, Any], family: str, *, list_item: bool = False) -> bool:
     if any(field.lower() in _PAYLOAD_FIELDS for field in part):
         return True
-    # A part's locator may be a display name for content in an inner wrapper.
-    # Check that part itself, preserving independent parts in attachment maps.
+    # A list item supplies a part boundary even when its locator and content
+    # have separate wrappers. Attachment maps may contain independent parts.
+    literal_fields = _literal_argument_fields(family)
+    locator_objects = _argument_objects(part, literal_fields) if list_item else (part,)
     if not any(
         field.lower() in _LOCATOR_FIELDS and any(
             isinstance(item, str) for item in (value if isinstance(value, list) else [value])
         )
-        for field, value in part.items()
+        for wrapper in locator_objects
+        for field, value in wrapper.items()
     ):
         return False
     return any(
         field.lower() in _PAYLOAD_FIELDS
-        for wrapper in _argument_objects(part, _literal_argument_fields(family))
+        for wrapper in _argument_objects(part, literal_fields)
         for field in wrapper
     )
 
