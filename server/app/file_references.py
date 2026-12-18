@@ -7,7 +7,7 @@ import re
 import string
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import idna
 
@@ -242,10 +242,10 @@ def _drive_identity(path: str) -> FileIdentity:
 
 
 def _file_uri_drive(path: str) -> tuple[str, str] | None:
+    path = _LEADING_DOT_SEGMENTS.sub("", _normalize_escapes(path))
     segment, separator, tail = path.removeprefix("/").partition("/")
-    drive = _normalize_escapes(segment)
-    if separator and _DRIVE.fullmatch(drive):
-        return drive.upper(), "/" + tail
+    if separator and _DRIVE.fullmatch(segment):
+        return segment.upper(), "/" + tail
     return None
 
 
@@ -432,8 +432,9 @@ def _split_file_uri_directory(uri: re.Match[str]) -> tuple[str, str, bool]:
     elif authority.userinfo or authority.port:
         return prefix, path, False
 
+    path = _LEADING_DOT_SEGMENTS.sub("", _normalize_escapes(path))
     share, _, tail = path.removeprefix("/").partition("/")
-    if _normalize_escapes(share) in {"", ".", ".."}:
+    if share in {"", ".", ".."}:
         return uri[0][:uri.start("path")], uri["path"], False
     return f"{prefix}/{share}", "/" + tail, True
 
@@ -458,9 +459,9 @@ def relative_working_directory(value: str, cwd: str) -> str | None:
         if native.startswith("/") and not windows:
             return None
         if windows:
-            # The appended operand is native Windows text. Escape literal
-            # percent signs and fragment delimiters before URI normalization.
-            native = native.replace("%", "%25").replace("#", "%23")
+            # Encode native text as a URI path, including literal percent
+            # signs, spaces and non-ASCII filename characters.
+            native = quote(native, safe="/!$&'()*+,;=:@", errors="surrogateescape")
         separator = "" if path.endswith("/") else "/"
         joined = native if native.startswith("/") else f"{path}{separator}{native}"
         return prefix + _uri_path(_normalize_escapes(joined))

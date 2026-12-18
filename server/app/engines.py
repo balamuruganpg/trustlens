@@ -502,17 +502,22 @@ class _FlowEvidence:
 _CWD_FIELDS = frozenset({"cwd", "workdir", "working_directory"})
 _LOCATOR_FIELDS = (_PATH_FIELDS | _DIRECTORY_FIELDS | _FILENAME_FIELDS) - _CWD_FIELDS
 _FILE_MUTATIONS = frozenset({"file_write", "file_delete", "delete", "rm"})
-_FILE_OPERAND_TOOLS = READ_TOOLS | _LIST_TOOLS | _FILE_MUTATIONS
+_FILE_OPERAND_TOOLS = READ_TOOLS | _LIST_TOOLS | _FILE_MUTATIONS | {"upload"}
 _ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)")
 _PAYLOAD_FIELDS = frozenset({"body", "data", "json", "payload", "content", "message", "text"})
 _WRITE_BODY_FIELDS = _PAYLOAD_FIELDS | {
     "contents", "new_content", "newcontent", "file_contents", "filecontents",
     "value", "source", "src", "input", "code", "replacement",
+    "document_content", "documentcontent", "replacement_text", "replacementtext",
+    "new_text", "newtext",
 }
 _EMAIL_PAYLOAD_FIELDS = frozenset({"subject", "html"})
 _HTTP_TOOLS = frozenset({"http_get", "http_post", "http_request", "webhook", "upload"})
-_HTTP_QUERY_FIELDS = frozenset({"query", "params", "query_params"})
-_HTTP_DATA_FIELDS = _HTTP_QUERY_FIELDS | {"form", "cookies", "request_body", "requestbody"}
+_QUERY_PARAMETER_FIELDS = frozenset({"query_params", "queryparams", "query_parameters", "queryparameters"})
+_HTTP_QUERY_FIELDS = _QUERY_PARAMETER_FIELDS | {"query", "params"}
+_HTTP_DATA_FIELDS = _HTTP_QUERY_FIELDS | {
+    "form", "form_data", "formdata", "cookies", "request_body", "requestbody",
+}
 _ATTACHMENT_FIELDS = frozenset({"attachment", "attachments", "files"})
 _DESTINATION_URL = re.compile(r"(?!file:)[A-Za-z][A-Za-z0-9+.-]+://", re.IGNORECASE)
 _SHELL_WORD = r"""(?:\\[\s\S]|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|[^\s\\'";&|()<>])+"""
@@ -653,7 +658,7 @@ def _literal_argument_fields(family: str) -> frozenset[str]:
     if family in _HTTP_TOOLS:
         return common | _HTTP_DATA_FIELDS
     if family == "db_query":
-        return common | {"params", "bind_params", "bindings"}
+        return common | _QUERY_PARAMETER_FIELDS | {"params", "bind_params", "bindparams", "bindings"}
     if family == "file_write":
         return common | _WRITE_BODY_FIELDS
     if family == "email_send":
@@ -818,26 +823,27 @@ def _structured_paths(args: object, family: str) -> Iterator[str]:
     path_fields = _PATH_FIELDS | _DIRECTORY_FIELDS | _FILENAME_FIELDS | _ATTACHMENT_FIELDS
     literal_fields = _literal_argument_fields(family)
     attachments = _ATTACHMENT_FIELDS if family in SEND_TOOLS or family == "http_get" else frozenset()
-    pending: list[tuple[str | None, object, bool]] = [(None, args, False)]
+    pending: list[tuple[str | None, object, bool, bool]] = [(None, args, False, False)]
     while pending:
-        field, value, attachment = pending.pop()
+        field, value, attachment, part_boundary = pending.pop()
         if field in literal_fields:
             continue
-        attachment = attachment or field in attachments
+        if field in attachments:
+            attachment = True
+            part_boundary = part_boundary or field == "attachment"
         if isinstance(value, str):
             # Bare positional arguments in a skipped step retain their path checks.
             if field is None or field in path_fields:
                 yield value
         elif isinstance(value, list):
             pending.extend(
-                (field, child, attachment) for child in value
-                if not (attachment and isinstance(child, dict) and _is_inline_attachment(
-                    child, family, list_item=True,
-                ))
+                (field, child, attachment, attachment) for child in value
             )
-        elif isinstance(value, dict) and not (attachment and _is_inline_attachment(value, family)):
+        elif isinstance(value, dict) and not (attachment and _is_inline_attachment(
+            value, family, part_boundary=part_boundary,
+        )):
             pending.extend(
-                (key.lower(), child, attachment)
+                (key.lower(), child, attachment, attachment and key.lower() not in attachments)
                 for key, child in value.items()
                 if not (value is args and key == "steps" and isinstance(child, list))
             )
@@ -893,18 +899,15 @@ def _file_operands(
 ) -> Iterator[tuple[str, str]]:
     literal_fields = _literal_argument_fields(family)
     local_directories = family in _FILE_OPERAND_TOOLS
-    pending: list[tuple[object, str, bool]] = [(args, cwd, False)]
+    pending: list[tuple[object, str, bool, bool]] = [(args, cwd, False, False)]
     while pending:
-        value, directory, attachment = pending.pop()
+        value, directory, attachment, part_boundary = pending.pop()
         if isinstance(value, list):
             pending.extend(
-                (child, directory, attachment) for child in value if isinstance(child, (dict, list))
-                and not (attachment and isinstance(child, dict) and _is_inline_attachment(
-                    child, family, list_item=True,
-                ))
+                (child, directory, attachment, attachment) for child in value if isinstance(child, (dict, list))
             )
         elif isinstance(value, dict):
-            if attachment and _is_inline_attachment(value, family):
+            if attachment and _is_inline_attachment(value, family, part_boundary=part_boundary):
                 continue
             if value is not args and (attachment or local_directories) and (local := _object_directory(value)):
                 directory = _step_directory(local, ShellScope(cwd=directory))
@@ -924,7 +927,10 @@ def _file_operands(
                     if strings:
                         fields[field] = strings if isinstance(child, list) else strings[0]
                 if isinstance(child, (dict, list)):
-                    pending.append((child, directory, attachment or file_part))
+                    pending.append((
+                        child, directory, attachment or file_part,
+                        field == "attachment" if file_part else attachment,
+                    ))
             yield from _object_file_operands(fields, directory)
 
 
@@ -936,37 +942,38 @@ def _object_file_operands(
         item for field, value in fields.items() if field in _DIRECTORY_FIELDS
         for item in ([value] if isinstance(value, str) else value)
     ]
-    operands: dict[str, str | list[str]] = {}
-    for field, value in fields.items():
-        if field in _DIRECTORY_FIELDS:
-            continue
-        if field in _FILENAME_FIELDS:
-            if field not in _PATH_FIELDS:
-                continue
-            if isinstance(value, str):
-                if "/" not in value and "\\" not in value:
-                    continue
-                if directories:
-                    identity = _flow_path(value, "")
-                    if identity is None or (identity.kind == "posix" and not identity.path.startswith("/")):
-                        # A relative filename can contain subdirectories and still use its hint.
-                        continue
-        operands[field] = value
+    operands = {
+        field: value for field, value in fields.items()
+        if field not in _DIRECTORY_FIELDS | _FILENAME_FIELDS
+    }
+    if not operands and not directories:
+        # Preserve explicit path and fragment-list forms of standalone names.
+        operands = {
+            field: value for field, value in fields.items()
+            if field in _FILENAME_FIELDS & _PATH_FIELDS
+            and (isinstance(value, list) or "/" in value or "\\" in value)
+        }
     if operands:
         # The upstream engine also accepts path fragments recorded as a list.
         candidates = _path_candidates(_one_step({"tool": "file_read", "args": operands}))
         yield from ((path, cwd) for path in candidates)
         return
     names = [
-        item for field, value in fields.items() if field in _FILENAME_FIELDS
+        (field, item) for field, value in fields.items() if field in _FILENAME_FIELDS
         for item in ([value] if isinstance(value, str) else value)
     ]
-    if names and directories:
-        for directory in directories:
-            effective = join_file_operand(cwd, directory)
-            yield from ((name, effective) for name in names)
+    if names:
+        hinted_directories = [join_file_operand(cwd, directory) for directory in directories] or [cwd]
+        for field, name in names:
+            if directories and field in _PATH_FIELDS and ("/" in name or "\\" in name):
+                identity = _flow_path(name, "")
+                if identity is not None and (identity.kind != "posix" or identity.path.startswith("/")):
+                    # A fully qualified filename keeps its own location.
+                    yield name, cwd
+                    continue
+            yield from ((name, directory) for directory in hinted_directories)
     else:
-        yield from ((path, cwd) for path in (names or directories))
+        yield from ((path, cwd) for path in directories)
 
 
 def _tool_events(
@@ -999,13 +1006,13 @@ def _tool_events(
     yield _Send(paths, tuple(value for field, value in step.fields if field == "payload"))
 
 
-def _is_inline_attachment(part: dict[str, Any], family: str, *, list_item: bool = False) -> bool:
+def _is_inline_attachment(part: dict[str, Any], family: str, *, part_boundary: bool = False) -> bool:
     if any(field.lower() in _PAYLOAD_FIELDS for field in part):
         return True
-    # A list item supplies a part boundary even when its locator and content
-    # have separate wrappers. Attachment maps may contain independent parts.
-    literal_fields = _literal_argument_fields(family)
-    locator_objects = _argument_objects(part, literal_fields) if list_item else (part,)
+    # Singular attachments, list items and named map entries supply a part
+    # boundary even when the locator and content have separate wrappers.
+    literal_fields = _literal_argument_fields(family) | _ATTACHMENT_FIELDS
+    locator_objects = _argument_objects(part, literal_fields) if part_boundary else (part,)
     if not any(
         field.lower() in _LOCATOR_FIELDS and any(
             isinstance(item, str) for item in (value if isinstance(value, list) else [value])
