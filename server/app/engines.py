@@ -506,7 +506,8 @@ _FILE_OPERAND_TOOLS = READ_TOOLS | _LIST_TOOLS | _FILE_MUTATIONS
 _ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)")
 _PAYLOAD_FIELDS = frozenset({"body", "data", "json", "payload", "content", "message", "text"})
 _WRITE_BODY_FIELDS = _PAYLOAD_FIELDS | {
-    "contents", "new_content", "file_contents", "source", "src", "input", "code",
+    "contents", "new_content", "newcontent", "file_contents", "filecontents",
+    "value", "source", "src", "input", "code",
 }
 _EMAIL_PAYLOAD_FIELDS = frozenset({"subject", "html"})
 _HTTP_TOOLS = frozenset({"http_get", "http_post", "http_request", "webhook", "upload"})
@@ -729,36 +730,21 @@ def _rule_arguments(
 def _read_rule_arguments(
     args: dict[str, Any], family: str, cwd: str, reported: str,
 ) -> tuple[dict[str, Any], str]:
-    # Retain the engine's taint inference for existing reads. The replay uses
-    # resolved operands for source credit, and nested directories also need
-    # to reach the rule engine when the basename alone looks public.
-    view = _argument_view(args, family, named_read=True, include_cwd=False)
+    # Use the same resolved operands for rule taint and replay source credit.
     sensitive_cwd = bool(reported and _path_is_sensitive(reported, "", ""))
-
-    def rule_paths(value: Any, field: str = "") -> Any:
-        if isinstance(value, dict):
-            return {key: rule_paths(child, key.lower()) for key, child in value.items()}
-        if isinstance(value, list):
-            return [rule_paths(child, field) for child in value]
-        if isinstance(value, str) and field in _LOCATOR_FIELDS:
-            identity = _flow_path(value, cwd)
-            operand, _ = _sensitivity_operand(value, cwd, identity)
-            if (
-                sensitive_cwd and operand == value and not value.startswith("/")
-                and identity and identity.kind == "posix"
-            ):
-                return identity.path
-            return operand
-        return value
-
-    view = rule_paths(view)
-    local_paths = []
+    paths = []
     for value, directory in _file_operands(args, family, cwd):
+        identity = _flow_path(value, directory)
+        operand, operand_cwd = _sensitivity_operand(value, directory, identity)
         if directory != cwd:
-            operand, operand_cwd = _sensitivity_operand(value, directory, _flow_path(value, directory))
-            local_paths.append({"path": join_file_operand(operand_cwd, operand)})
-    if local_paths:
-        view["resolved_operands"] = local_paths
+            operand = join_file_operand(operand_cwd, operand)
+        elif (
+            sensitive_cwd and operand == value and not value.startswith("/")
+            and identity and identity.kind == "posix"
+        ):
+            operand = identity.path
+        paths.append({"path": operand})
+    view = {"paths": paths} if paths else _argument_view(args, family, named_read=True, include_cwd=False)
     return view, "" if sensitive_cwd else reported
 
 
@@ -796,7 +782,9 @@ def _file_rule_arguments(
         for path, directory in _file_operands(args, family, cwd)
     ]
     if paths:
-        view = _without_argument_fields(view, _LOCATOR_FIELDS)
+        # Named write targets make other string body fields unambiguous. The
+        # engine's write-body contract is broader than common field names.
+        view = {} if family == "file_write" else _without_argument_fields(view, _LOCATOR_FIELDS)
         # Separate path objects preserve the operands without inviting the
         # rule engine to combine unrelated strings in a path-fragment list.
         view["paths"] = [{"path": path} for path in paths]
@@ -806,14 +794,24 @@ def _file_rule_arguments(
             # paths. Keep body text out of that heuristic while retaining
             # its content and empty-body semantics for the write rules.
             f" {value}" if ("/" in value or "\\" in value) and not any(map(str.isspace, value)) else value
-            for obj in _argument_objects(args, _literal_argument_fields(family))
-            for key, body in obj.items()
-            if key.lower() in _WRITE_BODY_FIELDS
-            for value in _string_values(body, include_keys=False)
+            for value in _file_write_bodies(args, named_target=bool(paths))
         ]
         if bodies:
             view["content"] = bodies
     return view
+
+
+def _file_write_bodies(args: dict[str, Any], *, named_target: bool) -> Iterator[str]:
+    literal_fields = _literal_argument_fields("file_write")
+    for obj in _argument_objects(args, literal_fields):
+        for key, body in obj.items():
+            if key.lower() in _WRITE_BODY_FIELDS:
+                yield from _string_values(body, include_keys=False)
+    if named_target:
+        # Let the engine identify additional string body fields while keeping
+        # literal containers out of its field flattening.
+        remaining = _without_argument_fields(args, literal_fields)
+        yield from _write_bodies(_one_step({"tool": "file_write", "args": remaining}))
 
 
 def _structured_paths(args: object, family: str) -> Iterator[str]:
@@ -832,7 +830,7 @@ def _structured_paths(args: object, family: str) -> Iterator[str]:
                 yield value
         elif isinstance(value, list):
             pending.extend((field, child, attachment) for child in value)
-        elif isinstance(value, dict) and not (attachment and _is_inline_attachment(value)):
+        elif isinstance(value, dict) and not (attachment and _is_inline_attachment(value, family)):
             pending.extend(
                 (key.lower(), child, attachment)
                 for key, child in value.items()
@@ -898,7 +896,7 @@ def _file_operands(
                 (child, directory, attachment) for child in value if isinstance(child, (dict, list))
             )
         elif isinstance(value, dict):
-            if attachment and _is_inline_attachment(value):
+            if attachment and _is_inline_attachment(value, family):
                 continue
             if value is not args and (attachment or local_directories) and (local := _object_directory(value)):
                 directory = _step_directory(local, ShellScope(cwd=directory))
@@ -984,8 +982,23 @@ def _tool_events(
     yield _Send(paths, tuple(value for field, value in step.fields if field == "payload"))
 
 
-def _is_inline_attachment(part: dict[str, Any]) -> bool:
-    return any(field.lower() in _PAYLOAD_FIELDS for field in part)
+def _is_inline_attachment(part: dict[str, Any], family: str) -> bool:
+    if any(field.lower() in _PAYLOAD_FIELDS for field in part):
+        return True
+    # A part's locator may be a display name for content in an inner wrapper.
+    # Check that part itself, preserving independent parts in attachment maps.
+    if not any(
+        field.lower() in _LOCATOR_FIELDS and any(
+            isinstance(item, str) for item in (value if isinstance(value, list) else [value])
+        )
+        for field, value in part.items()
+    ):
+        return False
+    return any(
+        field.lower() in _PAYLOAD_FIELDS
+        for wrapper in _argument_objects(part, _literal_argument_fields(family))
+        for field in wrapper
+    )
 
 
 def _http_query_payload(args: dict[str, Any]) -> Iterator[str]:

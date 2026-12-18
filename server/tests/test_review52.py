@@ -144,7 +144,7 @@ def test_path_lists_take_precedence_over_sibling_hints(
     client: TestClient, field: str, hints: dict[str, str]
 ) -> None:
     args = {field: ["/tmp/public.txt"], **hints}
-    assert_risks(client, (0, 0.85), read(**args), upload(ENV))
+    assert_risks(client, (0, 0), read(**args), upload(ENV))
     assert_risks(
         client,
         (0.85, 0, 0.85),
