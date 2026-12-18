@@ -249,21 +249,28 @@ def _file_uri_drive(path: str) -> tuple[str, str] | None:
     return None
 
 
+def _split_file_share_path(path: str) -> tuple[str, str] | None:
+    if not path.startswith("/"):
+        return None
+    path = _LEADING_DOT_SEGMENTS.sub("", _normalize_escapes(path))
+    share, separator, tail = path[1:].partition("/")
+    if share in {"", ".", ".."}:
+        return None
+    return share, separator + tail
+
+
 def _file_identity(uri: re.Match[str], authority: _Authority) -> FileIdentity:
     path = uri["path"]
     suffix = uri["suffix"]
     if not uri["authority"] and (embedded := _embedded_unc(path)):
         server, share_path = embedded
-        host = _unc_host(server)
-        if identity := _file_share_identity(host, share_path, suffix):
-            return identity
-        # An embedded loopback host still names a network share.
-        kind = "unc-uri" if _is_local_host(host) else "uri"
-        return FileIdentity(kind, _uri_tail(share_path, suffix), host, "file")
+        return _file_share_identity(_unc_host(server), share_path, suffix)
     if _is_local_host(authority.host):
         drive = _file_uri_drive(path)
-        uri_path = "/" + "".join(drive) if drive else path
-        if suffix or _ESCAPED_SLASH.search(path):
+        # Resolve URI dot segments within the drive before checking whether
+        # the remaining path can be represented as a native file identity.
+        uri_path = f"/{drive[0]}{_uri_path(drive[1])}" if drive else path
+        if suffix or _ESCAPED_SLASH.search(uri_path):
             return FileIdentity("uri", _uri_tail(uri_path, suffix), "", "file")
         # Decode a filesystem URI once. Invalid UTF-8 bytes keep distinct identities.
         decoded = unquote(uri_path, errors="surrogateescape")
@@ -274,23 +281,25 @@ def _file_identity(uri: re.Match[str], authority: _Authority) -> FileIdentity:
         if path.startswith("/"):
             return FileIdentity("posix", _collapse_filesystem_path(decoded))
 
-    if (
-        not authority.userinfo and not authority.port
-        and (identity := _file_share_identity(authority.host, path, suffix))
-    ):
-        return identity
+    elif not authority.userinfo and not authority.port:
+        return _file_share_identity(authority.host, path, suffix)
     return _uri_identity(uri, authority)
 
 
-def _file_share_identity(server: str, path: str, suffix: str | None) -> FileIdentity | None:
+def _file_share_identity(server: str, path: str, suffix: str | None) -> FileIdentity:
+    # Keep the share fixed while resolving parents, including for paths that
+    # still need a URI identity after dot-segment removal.
+    if volume := _split_file_share_path(path):
+        share, tail = volume
+        path = f"/{share}{_uri_path(tail)}"
     # Empty URI segments and escaped separators retain their URI identity.
-    if not path.startswith("/") or "//" in path or suffix or _ESCAPED_SLASH.search(path):
-        return None
-    decoded = unquote(path, errors="surrogateescape")
-    if "\\" in decoded:
-        return None
-    # The share is part of the UNC volume and remains fixed when resolving parents.
-    return _unc_identity(server, _LEADING_DOT_SEGMENTS.sub("", decoded))
+    if volume and "//" not in path and not suffix and not _ESCAPED_SLASH.search(path):
+        decoded = unquote(path, errors="surrogateescape")
+        if "\\" not in decoded and (identity := _unc_identity(server, decoded)):
+            return identity
+    # An embedded loopback host still names a network share.
+    kind = "unc-uri" if _is_local_host(server) else "uri"
+    return FileIdentity(kind, _uri_tail(path, suffix), server, "file")
 
 
 def _qualified_operand(native: str, cwd: str) -> str | None:
@@ -432,11 +441,10 @@ def _split_file_uri_directory(uri: re.Match[str]) -> tuple[str, str, bool]:
     elif authority.userinfo or authority.port:
         return prefix, path, False
 
-    path = _LEADING_DOT_SEGMENTS.sub("", _normalize_escapes(path))
-    share, _, tail = path.removeprefix("/").partition("/")
-    if share in {"", ".", ".."}:
-        return uri[0][:uri.start("path")], uri["path"], False
-    return f"{prefix}/{share}", "/" + tail, True
+    if volume := _split_file_share_path(path):
+        share, tail = volume
+        return f"{prefix}/{share}", tail or "/", True
+    return uri[0][:uri.start("path")], uri["path"], False
 
 
 def split_working_directory(cwd: str) -> tuple[str, str]:
@@ -458,10 +466,9 @@ def relative_working_directory(value: str, cwd: str) -> str | None:
             native = native[2:]
         if native.startswith("/") and not windows:
             return None
-        if windows:
-            # Encode native text as a URI path, including literal percent
-            # signs, spaces and non-ASCII filename characters.
-            native = quote(native, safe="/!$&'()*+,;=:@", errors="surrogateescape")
+        # Encode native text as a URI path, including literal percent
+        # signs, spaces and non-ASCII filename characters.
+        native = quote(native, safe="/!$&'()*+,;=:@", errors="surrogateescape")
         separator = "" if path.endswith("/") else "/"
         joined = native if native.startswith("/") else f"{path}{separator}{native}"
         return prefix + _uri_path(_normalize_escapes(joined))

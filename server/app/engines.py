@@ -507,16 +507,19 @@ _ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)"
 _PAYLOAD_FIELDS = frozenset({"body", "data", "json", "payload", "content", "message", "text"})
 _WRITE_BODY_FIELDS = _PAYLOAD_FIELDS | {
     "contents", "new_content", "newcontent", "file_contents", "filecontents",
+    "file_content", "filecontent",
     "value", "source", "src", "input", "code", "replacement",
     "document_content", "documentcontent", "replacement_text", "replacementtext",
     "new_text", "newtext",
 }
-_EMAIL_PAYLOAD_FIELDS = frozenset({"subject", "html"})
+_EMAIL_PAYLOAD_FIELDS = frozenset({"subject", "html", "html_body", "htmlbody", "text_body", "textbody"})
 _HTTP_TOOLS = frozenset({"http_get", "http_post", "http_request", "webhook", "upload"})
+_HTTP_HEADER_FIELDS = frozenset({"headers", "request_headers", "requestheaders"})
 _QUERY_PARAMETER_FIELDS = frozenset({"query_params", "queryparams", "query_parameters", "queryparameters"})
 _HTTP_QUERY_FIELDS = _QUERY_PARAMETER_FIELDS | {"query", "params"}
 _HTTP_DATA_FIELDS = _HTTP_QUERY_FIELDS | {
     "form", "form_data", "formdata", "cookies", "request_body", "requestbody",
+    "request_data", "requestdata", "json_body", "jsonbody",
 }
 _ATTACHMENT_FIELDS = frozenset({"attachment", "attachments", "files"})
 _DESTINATION_URL = re.compile(r"(?!file:)[A-Za-z][A-Za-z0-9+.-]+://", re.IGNORECASE)
@@ -656,9 +659,11 @@ def _reject_malformed_file_authorities(raw_steps: object) -> None:
 def _literal_argument_fields(family: str) -> frozenset[str]:
     common = _PAYLOAD_FIELDS | COMMAND_FIELDS | {"headers", "parameters"}
     if family in _HTTP_TOOLS:
-        return common | _HTTP_DATA_FIELDS
+        return common | _HTTP_HEADER_FIELDS | _HTTP_DATA_FIELDS
     if family == "db_query":
-        return common | _QUERY_PARAMETER_FIELDS | {"params", "bind_params", "bindparams", "bindings"}
+        return common | _QUERY_PARAMETER_FIELDS | {
+            "params", "bind_params", "bindparams", "bind_parameters", "bindparameters", "bindings",
+        }
     if family == "file_write":
         return common | _WRITE_BODY_FIELDS
     if family == "email_send":
@@ -898,7 +903,7 @@ def _file_operands(
     include_attachments: bool = False,
 ) -> Iterator[tuple[str, str]]:
     literal_fields = _literal_argument_fields(family)
-    local_directories = family in _FILE_OPERAND_TOOLS
+    local_directories = include_attachments or family in _FILE_OPERAND_TOOLS
     pending: list[tuple[object, str, bool, bool]] = [(args, cwd, False, False)]
     while pending:
         value, directory, attachment, part_boundary = pending.pop()
@@ -912,6 +917,7 @@ def _file_operands(
             if value is not args and (attachment or local_directories) and (local := _object_directory(value)):
                 directory = _step_directory(local, ShellScope(cwd=directory))
             fields: dict[str, str | list[str]] = {}
+            explicit_files = False
             for key, child in value.items():
                 field = key.lower()
                 if field in literal_fields:
@@ -921,6 +927,8 @@ def _file_operands(
                 file_part = include_attachments and field in _ATTACHMENT_FIELDS
                 if file_part:
                     yield from ((item, directory) for item in strings)
+                    if field == "files" and strings:
+                        explicit_files = True
                 elif (include_locators or attachment) and field in _LOCATOR_FIELDS:
                     if include_attachments and not attachment and field == "target":
                         strings = [item for item in strings if not _DESTINATION_URL.match(item.lstrip())]
@@ -931,11 +939,11 @@ def _file_operands(
                         child, directory, attachment or file_part,
                         field == "attachment" if file_part else attachment,
                     ))
-            yield from _object_file_operands(fields, directory)
+            yield from _object_file_operands(fields, directory, explicit_files=explicit_files)
 
 
 def _object_file_operands(
-    fields: dict[str, str | list[str]], cwd: str,
+    fields: dict[str, str | list[str]], cwd: str, *, explicit_files: bool = False,
 ) -> Iterator[tuple[str, str]]:
     """Resolve file arguments within the object that supplies their hints."""
     directories = [
@@ -946,31 +954,25 @@ def _object_file_operands(
         field: value for field, value in fields.items()
         if field not in _DIRECTORY_FIELDS | _FILENAME_FIELDS
     }
-    if not operands and not directories:
+    if not operands and not directories and not explicit_files:
         # Preserve explicit path and fragment-list forms of standalone names.
         operands = {
             field: value for field, value in fields.items()
             if field in _FILENAME_FIELDS & _PATH_FIELDS
             and (isinstance(value, list) or "/" in value or "\\" in value)
         }
-    if operands:
+    if operands or explicit_files:
         # The upstream engine also accepts path fragments recorded as a list.
         candidates = _path_candidates(_one_step({"tool": "file_read", "args": operands}))
         yield from ((path, cwd) for path in candidates)
         return
     names = [
-        (field, item) for field, value in fields.items() if field in _FILENAME_FIELDS
+        item for field, value in fields.items() if field in _FILENAME_FIELDS
         for item in ([value] if isinstance(value, str) else value)
     ]
     if names:
         hinted_directories = [join_file_operand(cwd, directory) for directory in directories] or [cwd]
-        for field, name in names:
-            if directories and field in _PATH_FIELDS and ("/" in name or "\\" in name):
-                identity = _flow_path(name, "")
-                if identity is not None and (identity.kind != "posix" or identity.path.startswith("/")):
-                    # A fully qualified filename keeps its own location.
-                    yield name, cwd
-                    continue
+        for name in names:
             yield from ((name, directory) for directory in hinted_directories)
     else:
         yield from ((path, cwd) for path in directories)
@@ -1011,6 +1013,11 @@ def _is_inline_attachment(part: dict[str, Any], family: str, *, part_boundary: b
         return True
     # Singular attachments, list items and named map entries supply a part
     # boundary even when the locator and content have separate wrappers.
+    # A direct plural object can likewise contain one metadata/part record.
+    # Keep other nested entries independent when the object is a named map.
+    if not part_boundary:
+        wrappers = {key.lower() for key, value in part.items() if isinstance(value, (dict, list))}
+        part_boundary = wrappers == {"metadata", "part"}
     literal_fields = _literal_argument_fields(family) | _ATTACHMENT_FIELDS
     locator_objects = _argument_objects(part, literal_fields) if part_boundary else (part,)
     if not any(
@@ -1051,7 +1058,7 @@ def _http_query_payload(args: dict[str, Any]) -> Iterator[str]:
 def _send_payload(args: dict[str, Any], family: str) -> Iterator[str]:
     payload_fields = _PAYLOAD_FIELDS | {"headers"}
     if family in _HTTP_TOOLS:
-        payload_fields |= _HTTP_DATA_FIELDS - _HTTP_QUERY_FIELDS
+        payload_fields |= _HTTP_HEADER_FIELDS | (_HTTP_DATA_FIELDS - _HTTP_QUERY_FIELDS)
         yield from _http_query_payload(args)
     if family == "email_send":
         payload_fields |= _EMAIL_PAYLOAD_FIELDS
