@@ -501,6 +501,8 @@ class _FlowEvidence:
 
 _CWD_FIELDS = frozenset({"cwd", "workdir", "working_directory"})
 _LOCATOR_FIELDS = (_PATH_FIELDS | _DIRECTORY_FIELDS | _FILENAME_FIELDS) - _CWD_FIELDS
+_FILE_HINT_FIELDS = _DIRECTORY_FIELDS | _FILENAME_FIELDS
+_EXPLICIT_PATH_FIELDS = _LOCATOR_FIELDS - _FILE_HINT_FIELDS
 _FILE_MUTATIONS = frozenset({"file_write", "file_delete", "delete", "rm"})
 _FILE_OPERAND_TOOLS = READ_TOOLS | _LIST_TOOLS | _FILE_MUTATIONS | {"upload"}
 _ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)")
@@ -512,15 +514,17 @@ _WRITE_BODY_FIELDS = _PAYLOAD_FIELDS | {
     "document_content", "documentcontent", "replacement_text", "replacementtext",
     "new_text", "newtext",
 }
-_EMAIL_PAYLOAD_FIELDS = frozenset({"subject", "html", "html_body", "htmlbody", "text_body", "textbody"})
+_EMAIL_BODY_FIELDS = frozenset({"html", "html_body", "htmlbody", "text_body", "textbody"})
+_EMAIL_PAYLOAD_FIELDS = _EMAIL_BODY_FIELDS | {"subject"}
 _HTTP_TOOLS = frozenset({"http_get", "http_post", "http_request", "webhook", "upload"})
 _HTTP_HEADER_FIELDS = frozenset({"headers", "request_headers", "requestheaders"})
 _QUERY_PARAMETER_FIELDS = frozenset({"query_params", "queryparams", "query_parameters", "queryparameters"})
 _HTTP_QUERY_FIELDS = _QUERY_PARAMETER_FIELDS | {"query", "params"}
-_HTTP_DATA_FIELDS = _HTTP_QUERY_FIELDS | {
-    "form", "form_data", "formdata", "cookies", "request_body", "requestbody",
+_HTTP_BODY_FIELDS = frozenset({
+    "form", "form_data", "formdata", "request_body", "requestbody",
     "request_data", "requestdata", "json_body", "jsonbody",
-}
+})
+_HTTP_DATA_FIELDS = _HTTP_QUERY_FIELDS | _HTTP_BODY_FIELDS | {"cookies"}
 _ATTACHMENT_FIELDS = frozenset({"attachment", "attachments", "files"})
 _DESTINATION_URL = re.compile(r"(?!file:)[A-Za-z][A-Za-z0-9+.-]+://", re.IGNORECASE)
 _SHELL_WORD = r"""(?:\\[\s\S]|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|[^\s\\'";&|()<>])+"""
@@ -844,9 +848,9 @@ def _structured_paths(args: object, family: str) -> Iterator[str]:
             pending.extend(
                 (field, child, attachment, attachment) for child in value
             )
-        elif isinstance(value, dict) and not (attachment and _is_inline_attachment(
-            value, family, part_boundary=part_boundary,
-        )):
+        elif isinstance(value, dict):
+            if attachment:
+                value = _attachment_file_view(value, family, part_boundary=part_boundary)
             pending.extend(
                 (key.lower(), child, attachment, attachment and key.lower() not in attachments)
                 for key, child in value.items()
@@ -900,25 +904,33 @@ def _argument_view(
 
 def _file_operands(
     args: dict[str, Any], family: str, cwd: str, *, include_locators: bool = True,
-    include_attachments: bool = False, _presence_only: bool = False,
+    include_attachments: bool = False,
 ) -> Iterator[tuple[str, str]]:
     literal_fields = _literal_argument_fields(family)
     local_directories = include_attachments or family in _FILE_OPERAND_TOOLS
-    pending: list[tuple[object, str, bool, bool]] = [(args, cwd, False, False)]
-    while pending:
-        value, directory, attachment, part_boundary = pending.pop()
-        if isinstance(value, list):
-            pending.extend(
-                (child, directory, attachment, attachment) for child in value if isinstance(child, (dict, list))
-            )
-        elif isinstance(value, dict):
-            if attachment and _is_inline_attachment(value, family, part_boundary=part_boundary):
+
+    # Each pending container retains the directory and the attachment boundary
+    # of its owning argument field, including during an operand-presence probe.
+    def walk(
+        pending: list[tuple[object, str, bool, bool]], *, presence_only: bool = False,
+    ) -> Iterator[tuple[str, str]]:
+        while pending:
+            value, directory, attachment, part_boundary = pending.pop()
+            if isinstance(value, list):
+                pending.extend(
+                    (child, directory, attachment, attachment) for child in value if isinstance(child, (dict, list))
+                )
                 continue
+            if not isinstance(value, dict):
+                continue
+            if attachment:
+                value = _attachment_file_view(value, family, part_boundary=part_boundary)
             if value is not args and (attachment or local_directories) and (local := _object_directory(value)):
                 directory = _step_directory(local, ShellScope(cwd=directory))
             fields: dict[str, str | list[str]] = {}
-            explicit_files = False
-            structured_files = []
+            children: list[tuple[str, tuple[object, str, bool, bool]]] = []
+            explicit_paths = False
+            use_locators = include_locators or attachment
             for key, child in value.items():
                 field = key.lower()
                 if field in literal_fields:
@@ -926,38 +938,46 @@ def _file_operands(
                 values = child if isinstance(child, list) else [child]
                 strings = [item for item in values if isinstance(item, str) and item.strip()]
                 file_part = include_attachments and field in _ATTACHMENT_FIELDS
+                locator = use_locators and field in _LOCATOR_FIELDS
                 if file_part:
                     yield from ((item, directory) for item in strings)
-                    if field == "files":
-                        explicit_files |= bool(strings)
-                        if isinstance(child, (dict, list)):
-                            structured_files.append(child)
-                elif (include_locators or attachment) and field in _LOCATOR_FIELDS:
+                elif locator:
                     if include_attachments and not attachment and field == "target":
                         strings = [item for item in strings if not _DESTINATION_URL.match(item.lstrip())]
                     if strings:
                         fields[field] = strings if isinstance(child, list) else strings[0]
                 if isinstance(child, (dict, list)):
-                    pending.append((
+                    children.append((field, (
                         child, directory, attachment or file_part,
                         field == "attachment" if file_part else attachment,
-                    ))
-            if structured_files and fields and not explicit_files and not _presence_only:
-                # Probe using the same attachment roles and local directories as
-                # normal traversal. A presence probe can keep fallback hints:
-                # any explicit file that replaces a hint also supplies an operand.
-                explicit_files = any(
-                    next(_file_operands(
-                        {"files": child}, family, directory,
-                        include_locators=False, include_attachments=True, _presence_only=True,
-                    ), None) is not None
-                    for child in structured_files
+                    )))
+                if (locator or file_part) and field in _EXPLICIT_PATH_FIELDS:
+                    explicit_paths |= bool(strings)
+
+            has_hints = use_locators and (
+                bool(fields.keys() & _FILE_HINT_FIELDS)
+                or any(field in _FILE_HINT_FIELDS for field, _ in children)
+            )
+            if has_hints and not explicit_paths and not presence_only:
+                # Presence checks use the normal traversal, but do not need
+                # precedence: a path that supersedes a hint is also an operand.
+                explicit_paths = any(
+                    next(walk([state], presence_only=True), None) is not None
+                    for field, state in children
+                    if field in _EXPLICIT_PATH_FIELDS
+                    and (use_locators or (include_attachments and field == "files"))
                 )
-            yield from _object_file_operands(fields, directory, explicit_files=explicit_files)
+            pending.extend(
+                state for field, state in children
+                if not (use_locators and explicit_paths and field in _FILE_HINT_FIELDS)
+            )
+            yield from _object_file_operands(fields, directory, explicit_paths=explicit_paths)
+
+    yield from walk([(args, cwd, False, False)])
 
 
 def _object_file_operands(
-    fields: dict[str, str | list[str]], cwd: str, *, explicit_files: bool = False,
+    fields: dict[str, str | list[str]], cwd: str, *, explicit_paths: bool = False,
 ) -> Iterator[tuple[str, str]]:
     """Resolve file arguments within the object that supplies their hints."""
     directories = [
@@ -966,16 +986,16 @@ def _object_file_operands(
     ]
     operands = {
         field: value for field, value in fields.items()
-        if field not in _DIRECTORY_FIELDS | _FILENAME_FIELDS
+        if field not in _FILE_HINT_FIELDS
     }
-    if not operands and not directories and not explicit_files:
+    if not operands and not directories and not explicit_paths:
         # Preserve explicit path and fragment-list forms of standalone names.
         operands = {
             field: value for field, value in fields.items()
             if field in _FILENAME_FIELDS & _PATH_FIELDS
             and (isinstance(value, list) or "/" in value or "\\" in value)
         }
-    if operands or explicit_files:
+    if operands or explicit_paths:
         # The upstream engine also accepts path fragments recorded as a list.
         candidates = _path_candidates(_one_step({"tool": "file_read", "args": operands}))
         yield from ((path, cwd) for path in candidates)
@@ -1022,35 +1042,66 @@ def _tool_events(
     yield _Send(paths, tuple(value for field, value in step.fields if field == "payload"))
 
 
-def _is_inline_attachment(part: dict[str, Any], family: str, *, part_boundary: bool = False) -> bool:
-    if any(field.lower() in _PAYLOAD_FIELDS for field in part):
-        return True
-    literal_fields = _literal_argument_fields(family)
+def _attachment_body_fields(family: str) -> frozenset[str]:
+    if family == "email_send":
+        return _PAYLOAD_FIELDS | _EMAIL_BODY_FIELDS
+    if family in _HTTP_TOOLS:
+        return _PAYLOAD_FIELDS | _HTTP_BODY_FIELDS
+    return _PAYLOAD_FIELDS
+
+
+def _attachment_file_view(
+    part: dict[str, Any], family: str, *, part_boundary: bool = False,
+) -> dict[str, Any]:
+    """Project an attachment onto its file-backed fields."""
+    body_fields = _attachment_body_fields(family)
+    if any(field.lower() in body_fields for field in part):
+        return {}
+    literal_fields = _literal_argument_fields(family) | _ATTACHMENT_FIELDS
     # Singular attachments, list items and named map entries supply a part
     # boundary even when the locator and content have separate wrappers.
-    # A direct plural object can likewise contain one metadata/part record.
-    # Keep other nested entries independent when the object is a named map.
-    if not part_boundary:
-        wrappers = {
-            key.lower() for key, value in part.items()
-            if isinstance(value, (dict, list)) and key.lower() not in literal_fields
-        }
-        part_boundary = wrappers == {"metadata", "part"}
-    literal_fields |= _ATTACHMENT_FIELDS
     locator_objects = _argument_objects(part, literal_fields) if part_boundary else (part,)
-    if not any(
+    if any(
         field.lower() in _LOCATOR_FIELDS and any(
             isinstance(item, str) for item in (value if isinstance(value, list) else [value])
         )
         for wrapper in locator_objects
         for field, value in wrapper.items()
-    ):
-        return False
-    return any(
-        field.lower() in _PAYLOAD_FIELDS
+    ) and any(
+        field.lower() in body_fields
         for wrapper in _argument_objects(part, literal_fields)
         for field in wrapper
-    )
+    ):
+        return {}
+    if part_boundary:
+        return part
+
+    # A direct plural container can hold split display metadata and content
+    # alongside independent file records. Recognize the split by the fields
+    # inside each wrapper. Only a distinct filename-only wrapper can be the
+    # display metadata for a content-only wrapper in this shape.
+    metadata = []
+    has_inline_body = False
+    for key, child in part.items():
+        if key.lower() in literal_fields or not isinstance(child, (dict, list)):
+            continue
+        wrapper_fields = [
+            {field.lower() for field in wrapper} for wrapper in _argument_objects(child, literal_fields)
+        ]
+        fields = set().union(*wrapper_fields)
+        if fields & _ATTACHMENT_FIELDS:
+            continue
+        locators = fields & _LOCATOR_FIELDS
+        if not locators and fields & body_fields:
+            has_inline_body = True
+        elif (
+            locators and locators <= _FILENAME_FIELDS and not fields & body_fields
+            and sum(bool(keys & _LOCATOR_FIELDS) for keys in wrapper_fields) == 1
+        ):
+            metadata.append(key)
+    if has_inline_body and len(metadata) == 1:
+        return {key: child for key, child in part.items() if key != metadata[0]}
+    return part
 
 
 def _http_query_payload(args: dict[str, Any]) -> Iterator[str]:
@@ -1074,7 +1125,8 @@ def _http_query_payload(args: dict[str, Any]) -> Iterator[str]:
 
 
 def _send_payload(args: dict[str, Any], family: str) -> Iterator[str]:
-    payload_fields = _PAYLOAD_FIELDS | {"headers"}
+    body_fields = _attachment_body_fields(family)
+    payload_fields = body_fields | {"headers"}
     if family in _HTTP_TOOLS:
         payload_fields |= _HTTP_HEADER_FIELDS | (_HTTP_DATA_FIELDS - _HTTP_QUERY_FIELDS)
         yield from _http_query_payload(args)
@@ -1088,7 +1140,7 @@ def _send_payload(args: dict[str, Any], family: str) -> Iterator[str]:
             elif field.lower() in _ATTACHMENT_FIELDS and isinstance(content, (dict, list)):
                 for part in _argument_objects(content, literal_fields):
                     for key, body in part.items():
-                        if key.lower() in _PAYLOAD_FIELDS:
+                        if key.lower() in body_fields:
                             yield from _string_values(body)
 
 
