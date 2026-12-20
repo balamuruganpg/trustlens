@@ -26,15 +26,17 @@ _WHOLE_NUMERIC_OFFSET = r"[+-]\d{2}(?::?\d{2}){0,2}"
 _NUMERIC_OFFSET = rf"{_WHOLE_NUMERIC_OFFSET}(?:[.,]\d+)?"
 _OFFSET_WHITESPACE = r"[\s\ufeff]*"
 _OFFSET_SUFFIX = re.compile(rf"{_OFFSET_WHITESPACE}({_WHOLE_NUMERIC_OFFSET})(?:[.,](\d+))?")
+_UTC_SUFFIX = re.compile(rf"{_OFFSET_WHITESPACE}[Zz]")
 _ZONED_SLASH_CLOCK_PREFIX = re.compile(
     r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:\s*[/Tt]\s*|\s+)"
-    rf"(?={_CLOCK}(?:[.,]\d+)?(?:[Zz]|{_OFFSET_WHITESPACE}{_NUMERIC_OFFSET})$)"
+    rf"(?={_CLOCK}(?:[.,]\d+)?{_OFFSET_WHITESPACE}(?:[Zz]|{_NUMERIC_OFFSET})$)"
 )
+_EXPANDED_YEAR = re.compile(r"[+-][0-9]{6}(?=-|[0-9]|W)")
 _TIMESTAMP_CLOCK = re.compile(
     r"(\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?))"
     # Only ASCII digits are ambiguous after an extended week weekday.
     rf"(\s+|[^0-9]|(?<!-W\d{{2}}-[1-7])[0-9])({_CLOCK})"
-    rf"(?:[.,](\d+)|(?=[Zz]?$|{_OFFSET_WHITESPACE}{_NUMERIC_OFFSET}$))"
+    rf"(?:[.,](\d+)|(?=$|{_OFFSET_WHITESPACE}(?:[Zz]|{_NUMERIC_OFFSET})$))"
 )
 
 
@@ -90,17 +92,21 @@ def _normalize_history_timestamp(value: str) -> tuple[datetime, int, str] | None
         text = f"{year}-{month.zfill(2)}-{day.zfill(2)}T{text[slash_day.end():]}"
 
     # Shifting by a Gregorian cycle preserves the calendar while giving datetime
-    # room to parse years 0 and 10000, resolve overflowing week dates in 9999,
-    # and apply offsets across their boundaries.
+    # room to parse expanded spellings of the supported calendar years, resolve
+    # overflowing week dates in 9999, and apply offsets across their boundaries.
     year_shift = 0
-    if text.startswith("0000"):
+    if expanded_year := _EXPANDED_YEAR.match(text):
+        year = int(expanded_year[0])
+        if not -1 <= year <= 10000 or expanded_year[0] == "-000000":
+            return None
+        parse_year = 400 + year % 400
+        year_shift = year - parse_year
+        text = f"{parse_year:04d}{text[expanded_year.end():]}"
+    elif text.startswith("0000"):
         text = f"0400{text[4:]}"
         year_shift = -400
     elif text.startswith("9999"):
         text = f"9599{text[4:]}"
-        year_shift = 400
-    elif text.startswith("+010000-"):
-        text = f"9600{text[7:]}"
         year_shift = 400
 
     fraction = ""
@@ -118,11 +124,14 @@ def _normalize_history_timestamp(value: str) -> tuple[datetime, int, str] | None
             end_of_day = True
         suffix = text[match.end() :]
         numeric_offset = _OFFSET_SUFFIX.fullmatch(suffix)
+        utc_suffix = _UTC_SUFFIX.fullmatch(suffix)
         if numeric_offset:
             suffix, offset_fraction = numeric_offset.groups()
             whole_offset = suffix
             offset_sign = suffix[0]
-        if digits is not None or end_of_day or numeric_offset or len(separator) > 1:
+        elif utc_suffix:
+            suffix = "Z"
+        if digits is not None or end_of_day or numeric_offset or utc_suffix or len(separator) > 1:
             text = f"{day}T{clock}{suffix}"
     if text.endswith("z"):
         text = text[:-1] + "Z"

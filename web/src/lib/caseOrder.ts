@@ -222,6 +222,8 @@ function normalizeCommentsAndZones(
   date: string, uncommented: string, marked: string, finalOffset: RegExpExecArray | undefined,
 ): string {
   const hasComments = date !== uncommented
+  // Comments in the gaps of an explicit slash clock become whitespace in the stored spelling.
+  if (hasComments && ZONED_SLASH_CLOCK_PREFIX.test(uncommented)) return uncommented
   const plainClock = CLOCK_PREFIX.exec(uncommented)
   const isoClock = plainClock ?? (hasComments ? COMMENTED_CLOCK_PREFIX.exec(uncommented) : null)
   const monthNameClock = !isoClock && hasComments ? MONTH_NAME_CLOCK_PREFIX.exec(uncommented) : null
