@@ -675,12 +675,23 @@ def _literal_argument_fields(family: str) -> frozenset[str]:
     return common
 
 
-def _argument_objects(args: object, literal_fields: frozenset[str]) -> Iterator[dict[str, Any]]:
+def _argument_objects(
+    args: object, literal_fields: frozenset[str], *, coalesce_filename_aliases: bool = False,
+) -> Iterator[dict[str, Any]]:
     """Visit argument wrappers without descending into literal data."""
     pending: list[object] = [args]
     while pending:
         value = pending.pop()
         if isinstance(value, dict):
+            if coalesce_filename_aliases:
+                names = {
+                    key: child for key, child in value.items()
+                    if key.lower() in _FILENAME_FIELDS and key.lower() not in literal_fields
+                }
+                label = _structured_file_hint("filename", names)
+                if isinstance(label, (str, list)):
+                    # Equal aliases in this record count as one filename-bearing wrapper.
+                    value = {**value, **dict.fromkeys(names, label)}
             yield value
             pending.extend(
                 child for key, child in reversed(value.items()) if key.lower() not in literal_fields
@@ -905,14 +916,21 @@ def _argument_view(
 def _structured_file_hint(field: str, value: Any) -> Any:
     """Unwrap a directory or filename value while preserving file records."""
     aliases = _LOCATOR_FIELDS if field in _DIRECTORY_FIELDS else _FILENAME_FIELDS
-    hint = value
-    while isinstance(hint, dict) and len(hint) == 1:
-        key, hint = next(iter(hint.items()))
-        if key.lower() not in aliases:
+    hint = None
+    pending = [value]
+    while pending:
+        child = pending.pop()
+        if isinstance(child, dict) and child:
+            if any(key.lower() not in aliases for key in child):
+                return value
+            pending.extend(child.values())
+            continue
+        if not (isinstance(child, str) or (isinstance(child, list) and all(isinstance(item, str) for item in child))):
             return value
-    if isinstance(hint, str) or (isinstance(hint, list) and all(isinstance(item, str) for item in hint)):
-        return hint
-    return value
+        if hint is not None and child != hint:
+            return value
+        hint = child
+    return hint
 
 
 def _paired_file_hints(
@@ -1129,7 +1147,7 @@ def _attachment_file_view(
     for key, child in part.items():
         if key.lower() in literal_fields or not isinstance(child, (dict, list)):
             continue
-        wrappers = list(_argument_objects(child, literal_fields))
+        wrappers = list(_argument_objects(child, literal_fields, coalesce_filename_aliases=True))
         fields = {field.lower() for wrapper in wrappers for field in wrapper}
         if fields & _ATTACHMENT_FIELDS:
             continue
