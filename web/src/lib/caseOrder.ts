@@ -570,9 +570,9 @@ function parseBoundaryTimestamp(date: string): number {
   return NaN
 }
 
-function stamp(iso: string): [milliseconds: number, remainder: string] {
+export function parseStoredTimestamp(iso: string): [milliseconds: number, remainder: string] | null {
   const timestamp = normalizeTimestamp(iso.replace(EDGE_WHITESPACE, ''))
-  if (!timestamp) return [0, '']
+  if (!timestamp) return null
   const [normalized, offsetSeconds, signedOffsetFraction] = timestamp
   let remainder = ''
   let date = normalized
@@ -589,7 +589,7 @@ function stamp(iso: string): [milliseconds: number, remainder: string] {
   const utcDate = date.replace(ZONELESS_TIMESTAMP, '$1T$2Z')
   let milliseconds = Date.parse(utcDate)
   if (Number.isNaN(milliseconds) && (offsetSeconds || signedOffsetFraction)) milliseconds = parseBoundaryTimestamp(utcDate)
-  if (Number.isNaN(milliseconds)) return [0, '']
+  if (Number.isNaN(milliseconds)) return null
   milliseconds -= offsetSeconds * 1000
 
   // Align the clock and offset fractions so subtraction keeps every digit.
@@ -605,14 +605,14 @@ function stamp(iso: string): [milliseconds: number, remainder: string] {
     remainder = remainingUnits.toString().padStart(precision, '0').replace(/0+$/, '')
   }
   if (Math.abs(milliseconds) > DATE_LIMIT_MILLISECONDS || (milliseconds === DATE_LIMIT_MILLISECONDS && remainder)) {
-    return [0, '']
+    return null
   }
   return [milliseconds, remainder]
 }
 
 export function compareCasesNewestFirst(a: CaseOrder, b: CaseOrder): number {
-  const [aMillis, aRemainder] = stamp(a.created_at)
-  const [bMillis, bRemainder] = stamp(b.created_at)
+  const [aMillis, aRemainder] = parseStoredTimestamp(a.created_at) ?? [0, '']
+  const [bMillis, bRemainder] = parseStoredTimestamp(b.created_at) ?? [0, '']
   if (aMillis !== bMillis) return bMillis - aMillis
   if (aRemainder !== bRemainder) return bRemainder > aRemainder ? 1 : -1
   if (a.id === b.id) return 0

@@ -1,3 +1,5 @@
+import { parseStoredTimestamp } from './caseOrder.ts'
+
 export function formatScore(value: number): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
   return value.toFixed(3)
@@ -21,8 +23,9 @@ export function formatCount(value: number): string {
 }
 
 export function formatWhen(iso: string): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
+  const timestamp = parseStoredTimestamp(iso)
+  if (!timestamp) return iso
+  const date = new Date(timestamp[0])
   return new Intl.DateTimeFormat(undefined, {
     month: 'short',
     day: 'numeric',

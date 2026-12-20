@@ -1039,10 +1039,12 @@ def _object_file_operands(
     fields: dict[str, str | list[str]], cwd: str, *, explicit_paths: bool = False,
 ) -> Iterator[tuple[str, str]]:
     """Resolve file arguments within the object that supplies their hints."""
-    directories = [
+    # Equivalent hint aliases in this object describe a single operand per value.
+    # Keep deduplication local so distinct file records retain their operands.
+    directories = list(dict.fromkeys(
         item for field, value in fields.items() if field in _DIRECTORY_FIELDS
         for item in ([value] if isinstance(value, str) else value)
-    ]
+    ))
     operands = {
         field: value for field, value in fields.items()
         if field not in _FILE_HINT_FIELDS
@@ -1059,10 +1061,10 @@ def _object_file_operands(
         candidates = _path_candidates(_one_step({"tool": "file_read", "args": operands}))
         yield from ((path, cwd) for path in candidates)
         return
-    names = [
+    names = list(dict.fromkeys(
         item for field, value in fields.items() if field in _FILENAME_FIELDS
         for item in ([value] if isinstance(value, str) else value)
-    ]
+    ))
     if names:
         hinted_directories = [join_file_operand(cwd, directory) for directory in directories] or [cwd]
         for name in names:

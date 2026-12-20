@@ -81,8 +81,8 @@ def _offset_specifies_seconds(offset: str) -> bool:
     return ":" not in body and body.isdigit() and len(body) == 6
 
 
-def _history_timestamp(value: str) -> str:
-    """Sort stored timestamps by UTC instant, retaining all fractional digits."""
+def _normalize_history_timestamp(value: str) -> tuple[datetime, int, str] | None:
+    """Resolve the UTC clock, calendar year and fractional digits of a stored timestamp."""
     text = value.strip()
     if slash_day := _ZONED_SLASH_CLOCK_PREFIX.match(text):
         first, second, third = slash_day[1].split("/")
@@ -109,7 +109,7 @@ def _history_timestamp(value: str) -> str:
         fraction = (digits or "").rstrip("0")
         if clock.startswith("24"):
             if clock[2:].replace(":", "").strip("0") or fraction:
-                return value
+                return None
             clock = "00"
             end_of_day = True
         suffix = text[match.end() :]
@@ -125,7 +125,7 @@ def _history_timestamp(value: str) -> str:
     try:
         timestamp = datetime.fromisoformat(text)
     except (ValueError, OverflowError):
-        return value
+        return None
 
     if timestamp.year in (1, 9999):
         shift = 400 if timestamp.year == 1 else -400
@@ -144,11 +144,27 @@ def _history_timestamp(value: str) -> str:
         timestamp += timedelta(seconds=carry)
     if end_of_day:
         timestamp += timedelta(days=1)
+    return timestamp, timestamp.year + year_shift, fraction
+
+
+def _history_timestamp(value: str) -> str:
+    """Sort stored timestamps by UTC instant, retaining all fractional digits."""
+    normalized = _normalize_history_timestamp(value)
+    if normalized is None:
+        return value
+    timestamp, year, fraction = normalized
     day = timestamp.date().isoformat()
-    year = timestamp.year + year_shift
     # ':' sorts after '9' in SQLite, putting five-digit years after four-digit years.
     sort_year = f":{year}" if year >= 10000 else f"{year:04d}"
     return f"{sort_year}{day[4:]}T{timestamp.time().isoformat(timespec='seconds')}.{fraction}"
+
+
+def _activity_day(value: str) -> str:
+    normalized = _normalize_history_timestamp(value)
+    if normalized is None:
+        return value[:10]
+    timestamp, year, _ = normalized
+    return f"{year:04d}{timestamp.date().isoformat()[4:]}"
 
 
 class Database:
@@ -388,17 +404,17 @@ class Database:
         with self._connection() as connection:
             rows = connection.execute(
                 """
-                SELECT 'scans', score, flagged, categories, substr(created_at, 1, 10)
+                SELECT 'scans', score, flagged, categories, created_at
                 FROM scans
                 WHERE kind = ?
                 UNION ALL
-                SELECT 'traces', score, flagged, categories, substr(created_at, 1, 10)
+                SELECT 'traces', score, flagged, categories, created_at
                 FROM traces
                 """,
                 (CASE_KIND,),
             )
-            for kind, score, flagged, categories, day in rows:
-                yield kind, score, bool(flagged), json.loads(categories), day
+            for kind, score, flagged, categories, created_at in rows:
+                yield kind, score, bool(flagged), json.loads(categories), _activity_day(created_at)
 
     @staticmethod
     def _scan_result(row: tuple[Any, ...]) -> dict[str, Any]:
