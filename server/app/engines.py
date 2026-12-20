@@ -902,6 +902,35 @@ def _argument_view(
     return view
 
 
+def _structured_file_hint(field: str, value: Any) -> Any:
+    """Unwrap a directory or filename value while preserving file records."""
+    aliases = _LOCATOR_FIELDS if field in _DIRECTORY_FIELDS else _FILENAME_FIELDS
+    hint = value
+    while isinstance(hint, dict) and len(hint) == 1:
+        key, hint = next(iter(hint.items()))
+        if key.lower() not in aliases:
+            return value
+    if isinstance(hint, str) or (isinstance(hint, list) and all(isinstance(item, str) for item in hint)):
+        return hint
+    return value
+
+
+def _paired_file_hints(
+    value: dict[str, Any], literal_fields: frozenset[str],
+) -> dict[str, Any]:
+    """Resolve structured hints only where their sibling supplies the other role."""
+    hints = {
+        key: _structured_file_hint(key.lower(), child)
+        for key, child in value.items()
+        if key.lower() in _LOCATOR_FIELDS & _FILE_HINT_FIELDS and key.lower() not in literal_fields
+    }
+    fields = {
+        key.lower() for key, child in hints.items()
+        if any(isinstance(item, str) and item.strip() for item in (child if isinstance(child, list) else [child]))
+    }
+    return hints if fields & _DIRECTORY_FIELDS and fields & _FILENAME_FIELDS else {}
+
+
 def _file_operands(
     args: dict[str, Any], family: str, cwd: str, *, include_locators: bool = True,
     include_attachments: bool = False,
@@ -913,6 +942,7 @@ def _file_operands(
     # of its owning argument field, including during an operand-presence probe.
     def walk(
         pending: list[tuple[object, str, bool, bool]], *, presence_only: bool = False,
+        explicit_only: bool = False,
     ) -> Iterator[tuple[str, str]]:
         while pending:
             value, directory, attachment, part_boundary = pending.pop()
@@ -928,17 +958,19 @@ def _file_operands(
             if value is not args and (attachment or local_directories) and (local := _object_directory(value)):
                 directory = _step_directory(local, ShellScope(cwd=directory))
             fields: dict[str, str | list[str]] = {}
-            children: list[tuple[str, tuple[object, str, bool, bool]]] = []
+            children: list[tuple[str, tuple[object, str, bool, bool], bool]] = []
             explicit_paths = False
             use_locators = include_locators or attachment
+            hints = _paired_file_hints(value, literal_fields) if use_locators else {}
             for key, child in value.items():
                 field = key.lower()
                 if field in literal_fields:
                     continue
-                values = child if isinstance(child, list) else [child]
-                strings = [item for item in values if isinstance(item, str) and item.strip()]
                 file_part = include_attachments and field in _ATTACHMENT_FIELDS
                 locator = use_locators and field in _LOCATOR_FIELDS
+                child = hints.get(key, child)
+                values = child if isinstance(child, list) else [child]
+                strings = [item for item in values if isinstance(item, str) and item.strip()]
                 if file_part:
                     yield from ((item, directory) for item in strings)
                 elif locator:
@@ -947,31 +979,40 @@ def _file_operands(
                     if strings:
                         fields[field] = strings if isinstance(child, list) else strings[0]
                 if isinstance(child, (dict, list)):
-                    children.append((field, (
+                    state = (
                         child, directory, attachment or file_part,
                         field == "attachment" if file_part else attachment,
-                    )))
+                    )
+                    is_hint = field in _FILE_HINT_FIELDS
+                    # A singular file can carry an explicit path in its own record.
+                    if locator and field == "file" and not presence_only and next(
+                        walk([state], presence_only=True, explicit_only=True), None,
+                    ) is not None:
+                        explicit_paths = True
+                        is_hint = False
+                    children.append((field, state, is_hint))
                 if (locator or file_part) and field in _EXPLICIT_PATH_FIELDS:
                     explicit_paths |= bool(strings)
 
             has_hints = use_locators and (
                 bool(fields.keys() & _FILE_HINT_FIELDS)
-                or any(field in _FILE_HINT_FIELDS for field, _ in children)
+                or any(is_hint for _, _, is_hint in children)
             )
             if has_hints and not explicit_paths and not presence_only:
                 # Presence checks use the normal traversal, but do not need
                 # precedence: a path that supersedes a hint is also an operand.
                 explicit_paths = any(
                     next(walk([state], presence_only=True), None) is not None
-                    for field, state in children
+                    for field, state, _ in children
                     if field in _EXPLICIT_PATH_FIELDS
                     and (use_locators or (include_attachments and field == "files"))
                 )
             pending.extend(
-                state for field, state in children
-                if not (use_locators and explicit_paths and field in _FILE_HINT_FIELDS)
+                state for _, state, is_hint in children
+                if not (use_locators and explicit_paths and is_hint)
             )
-            yield from _object_file_operands(fields, directory, explicit_paths=explicit_paths)
+            if not explicit_only or explicit_paths:
+                yield from _object_file_operands(fields, directory, explicit_paths=explicit_paths)
 
     yield from walk([(args, cwd, False, False)])
 
@@ -1058,16 +1099,19 @@ def _attachment_file_view(
     if any(field.lower() in body_fields for field in part):
         return {}
     literal_fields = _literal_argument_fields(family) | _ATTACHMENT_FIELDS
+
+    def has_locator(wrapper: dict[str, Any]) -> bool:
+        return any(
+            field.lower() in _LOCATOR_FIELDS and any(
+                isinstance(item, str) for item in (value if isinstance(value, list) else [value])
+            )
+            for field, value in wrapper.items()
+        )
+
     # Singular attachments, list items and named map entries supply a part
     # boundary even when the locator and content have separate wrappers.
     locator_objects = _argument_objects(part, literal_fields) if part_boundary else (part,)
-    if any(
-        field.lower() in _LOCATOR_FIELDS and any(
-            isinstance(item, str) for item in (value if isinstance(value, list) else [value])
-        )
-        for wrapper in locator_objects
-        for field, value in wrapper.items()
-    ) and any(
+    if any(has_locator(wrapper) for wrapper in locator_objects) and any(
         field.lower() in body_fields
         for wrapper in _argument_objects(part, literal_fields)
         for field in wrapper
@@ -1085,10 +1129,8 @@ def _attachment_file_view(
     for key, child in part.items():
         if key.lower() in literal_fields or not isinstance(child, (dict, list)):
             continue
-        wrapper_fields = [
-            {field.lower() for field in wrapper} for wrapper in _argument_objects(child, literal_fields)
-        ]
-        fields = set().union(*wrapper_fields)
+        wrappers = list(_argument_objects(child, literal_fields))
+        fields = {field.lower() for wrapper in wrappers for field in wrapper}
         if fields & _ATTACHMENT_FIELDS:
             continue
         locators = fields & _LOCATOR_FIELDS
@@ -1096,11 +1138,15 @@ def _attachment_file_view(
             has_inline_body = True
         elif (
             locators and locators <= _FILENAME_FIELDS and not fields & body_fields
-            and sum(bool(keys & _LOCATOR_FIELDS) for keys in wrapper_fields) == 1
+            and sum(has_locator(wrapper) for wrapper in wrappers) == 1
         ):
             metadata.append(key)
-    if has_inline_body and len(metadata) == 1:
-        return {key: child for key, child in part.items() if key != metadata[0]}
+    if has_inline_body:
+        # An explicit metadata wrapper identifies the label when other
+        # filename-only wrappers describe independent files.
+        candidates = [key for key in metadata if key.lower() == "metadata"] or metadata
+        if len(candidates) == 1:
+            return {key: child for key, child in part.items() if key != candidates[0]}
     return part
 
 
