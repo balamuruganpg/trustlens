@@ -28,12 +28,12 @@ _OFFSET_WHITESPACE = r"[\s\ufeff]*"
 _OFFSET_SUFFIX = re.compile(rf"{_OFFSET_WHITESPACE}({_WHOLE_NUMERIC_OFFSET})(?:[.,](\d+))?")
 _ZONED_SLASH_CLOCK_PREFIX = re.compile(
     r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:\s*[/Tt]\s*|\s+)"
-    rf"(?={_CLOCK}(?:[.,]\d+)?{_OFFSET_WHITESPACE}{_NUMERIC_OFFSET}$)"
+    rf"(?={_CLOCK}(?:[.,]\d+)?(?:[Zz]|{_OFFSET_WHITESPACE}{_NUMERIC_OFFSET})$)"
 )
 _TIMESTAMP_CLOCK = re.compile(
     r"(\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?))"
     # Only ASCII digits are ambiguous after an extended week weekday.
-    rf"(?:\s+|[^0-9]|(?<!-W\d{{2}}-[1-7])[0-9])({_CLOCK})"
+    rf"(\s+|[^0-9]|(?<!-W\d{{2}}-[1-7])[0-9])({_CLOCK})"
     rf"(?:[.,](\d+)|(?=[Zz]?$|{_OFFSET_WHITESPACE}{_NUMERIC_OFFSET}$))"
 )
 
@@ -90,11 +90,15 @@ def _normalize_history_timestamp(value: str) -> tuple[datetime, int, str] | None
         text = f"{year}-{month.zfill(2)}-{day.zfill(2)}T{text[slash_day.end():]}"
 
     # Shifting by a Gregorian cycle preserves the calendar while giving datetime
-    # room to parse years 0 and 10000 and apply offsets across their boundaries.
+    # room to parse years 0 and 10000, resolve overflowing week dates in 9999,
+    # and apply offsets across their boundaries.
     year_shift = 0
-    if text.startswith("0000-"):
+    if text.startswith("0000"):
         text = f"0400{text[4:]}"
         year_shift = -400
+    elif text.startswith("9999"):
+        text = f"9599{text[4:]}"
+        year_shift = 400
     elif text.startswith("+010000-"):
         text = f"9600{text[7:]}"
         year_shift = 400
@@ -105,7 +109,7 @@ def _normalize_history_timestamp(value: str) -> tuple[datetime, int, str] | None
     whole_offset = ""
     end_of_day = False
     if match := _TIMESTAMP_CLOCK.match(text):
-        day, clock, digits = match.groups()
+        day, separator, clock, digits = match.groups()
         fraction = (digits or "").rstrip("0")
         if clock.startswith("24"):
             if clock[2:].replace(":", "").strip("0") or fraction:
@@ -118,7 +122,7 @@ def _normalize_history_timestamp(value: str) -> tuple[datetime, int, str] | None
             suffix, offset_fraction = numeric_offset.groups()
             whole_offset = suffix
             offset_sign = suffix[0]
-        if digits is not None or end_of_day or numeric_offset:
+        if digits is not None or end_of_day or numeric_offset or len(separator) > 1:
             text = f"{day}T{clock}{suffix}"
     if text.endswith("z"):
         text = text[:-1] + "Z"

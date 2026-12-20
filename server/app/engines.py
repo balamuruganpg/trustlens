@@ -927,6 +927,8 @@ def _structured_file_hint(field: str, value: Any) -> Any:
             continue
         if not (isinstance(child, str) or (isinstance(child, list) and all(isinstance(item, str) for item in child))):
             return value
+        if isinstance(child, list) and len(child) == 1:
+            child = child[0]
         if hint is not None and child != hint:
             return value
         hint = child

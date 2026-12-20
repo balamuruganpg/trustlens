@@ -59,7 +59,7 @@ const SIGNED_ZONE_COMMENTS = new RegExp(
 const OFFSET = String.raw`[+-](?:${CLOCK}|\d{2}:\d)(?:[.,]\d+)?`
 const ZONED_SLASH_CLOCK_PREFIX = new RegExp(
   String.raw`^(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:${WHITESPACE}*[/Tt]${WHITESPACE}*|${WHITESPACE}+)` +
-  String.raw`(?=${CLOCK}(?:[.,]\d+)?${WHITESPACE}*${OFFSET}(?:${ZONE_LABEL})?$)`, 'su',
+  String.raw`(?=${CLOCK}(?:[.,]\d+)?${WHITESPACE}*(?:[Zz]|${OFFSET})(?:${ZONE_LABEL})?$)`, 'su',
 )
 // A comment beside a colon is whitespace in the marked string, same as the named-offset scanner.
 const SHORT_COLON_OFFSET = `${SHORT_OFFSET_FIELD}${FIELD_GAP}:${FIELD_GAP}${SHORT_OFFSET_FIELD}`
