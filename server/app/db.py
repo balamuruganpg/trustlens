@@ -25,6 +25,7 @@ _CLOCK = r"\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?"
 _WHOLE_NUMERIC_OFFSET = r"[+-]\d{2}(?::?\d{2}){0,2}"
 _NUMERIC_OFFSET = rf"{_WHOLE_NUMERIC_OFFSET}(?:[.,]\d+)?"
 _TIMESTAMP_WHITESPACE = r"[\s\ufeff]"
+_TIMESTAMP_EDGE_WHITESPACE = re.compile(rf"^{_TIMESTAMP_WHITESPACE}+|{_TIMESTAMP_WHITESPACE}+$")
 _OFFSET_SUFFIX = re.compile(rf"{_TIMESTAMP_WHITESPACE}*({_WHOLE_NUMERIC_OFFSET})(?:[.,](\d+))?")
 _UTC_SUFFIX = re.compile(rf"{_TIMESTAMP_WHITESPACE}*[Zz]")
 _ZONED_SLASH_CLOCK_PREFIX = re.compile(
@@ -86,7 +87,7 @@ def _offset_specifies_seconds(offset: str) -> bool:
 
 def _normalize_history_timestamp(value: str) -> tuple[datetime, int, str] | None:
     """Resolve the UTC clock, calendar year and fractional digits of a stored timestamp."""
-    text = value.strip()
+    text = _TIMESTAMP_EDGE_WHITESPACE.sub("", value)
     if slash_day := _ZONED_SLASH_CLOCK_PREFIX.match(text):
         first, second, third = slash_day[1].split("/")
         year, month, day = (first, second, third) if len(first) == 4 else (third, first, second)

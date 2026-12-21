@@ -59,7 +59,7 @@ const SIGNED_ZONE_COMMENTS = new RegExp(
 const OFFSET = String.raw`[+-](?:${CLOCK}|\d{2}:\d)(?:[.,]\d+)?`
 const ZONED_SLASH_CLOCK_PREFIX = new RegExp(
   String.raw`^(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:${WHITESPACE}*[/Tt]${WHITESPACE}*|${WHITESPACE}+)` +
-  String.raw`(?=${CLOCK}(?:[.,]\d+)?${WHITESPACE}*(?:[Zz]|${OFFSET})(?:${ZONE_LABEL})?$)`, 'su',
+  String.raw`(?=${CLOCK}(?:[.,]\d+)?${WHITESPACE}*(?:[Zz]|${OFFSET}(?:${WHITESPACE}*${UTC_ZONE_NAME})?)(?:${ZONE_LABEL})?$)`, 'su',
 )
 // A comment beside a colon is whitespace in the marked string, same as the named-offset scanner.
 const SHORT_COLON_OFFSET = `${SHORT_OFFSET_FIELD}${FIELD_GAP}:${FIELD_GAP}${SHORT_OFFSET_FIELD}`
@@ -75,8 +75,8 @@ const CLOCK_SEPARATOR = String.raw`${WHITESPACE}+|\D|(?<!-W\d{2}-[1-7])\d`
 const CLOCK_PREFIX = new RegExp(String.raw`^(${DAY})(${CLOCK_SEPARATOR})${CLOCK}([.,]\d+)?`, 'u')
 const COMMENTED_DIGIT_PAIR = String.raw`\d${FIELD_GAP}\d`
 const COMMENTED_YEAR = String.raw`\d(?:${FIELD_GAP}\d){3}`
-// Six digits with the same between-digit gap as a four-digit year. The sign keeps it off the four-digit form.
-const COMMENTED_EXPANDED_YEAR = String.raw`[+-]\d(?:${FIELD_GAP}\d){5}`
+// Six digits with comment gaps after the sign and between digits.
+const COMMENTED_EXPANDED_YEAR = String.raw`[+-]${FIELD_GAP}\d(?:${FIELD_GAP}\d){5}`
 // Dashed month and day take one comment gap, same as a week field.
 const DAY_WITH_WHITESPACE = String.raw`(?:${COMMENTED_YEAR}|${COMMENTED_EXPANDED_YEAR})(?:${FIELD_GAP}-${FIELD_GAP}${COMMENTED_DIGIT_PAIR}${FIELD_GAP}-${FIELD_GAP}${COMMENTED_DIGIT_PAIR}|` +
   String.raw`${FIELD_GAP}-${FIELD_GAP}W${FIELD_GAP}${COMMENTED_DIGIT_PAIR}(?:${FIELD_GAP}-${FIELD_GAP}[1-7])?|` +
@@ -266,11 +266,11 @@ function normalizeCommentsAndZones(
   // Slash dates keep an offset fraction when a comment sits immediately before its decimal point.
   const legacySlashOffsetFraction = legacySlashClock &&
     unprefixedOffsetFractionFollowsComment(marked.slice(clockEnd), date.slice(clockEnd))
-  // Recover comments in whole numeric offsets of explicit slash clocks, too.
-  const legacySlashIntegerOffset = legacySlashClock && suffixComment && joinedUnprefixed &&
-    !trailingZones && !/[.,]/.test(joinedUnprefixed) &&
+  // Recover comments anywhere in numeric offsets of explicit slash clocks, including fractions.
+  const legacySlashCommentedOffset = legacySlashClock && suffixComment && joinedUnprefixed &&
+    !trailingZones &&
     ZONED_SLASH_CLOCK_PREFIX.test(`${dayAndClock} ${sign}${joinedUnprefixed}`)
-  const legacySlashOffset = legacySlashOffsetFraction || legacySlashIntegerOffset
+  const legacySlashOffset = legacySlashOffsetFraction || legacySlashCommentedOffset
   if (!isoClock && !monthNameClock && !fractionComment && !dayComment && !legacySlashOffset) return date
   if (!plainClock && !monthNameClock && !clockComment && !legacySlashOffset) return date
   const commentedNativeZone = suffixComment && BARE_NATIVE_ZONE.test(uncommentedSuffix)
@@ -285,7 +285,7 @@ function normalizeCommentsAndZones(
   const unprefixedComment = unprefixedOffset?.includes('(') &&
     !(monthNameClock && commentImmediatelyBeforeComma(unprefixedOffset))
   const recoverUnprefixed = suffixComment && unprefixedOffset &&
-    (legacySlashIntegerOffset || withSeconds || tClock || earlyCalendar || unprefixedComment || !Number.isFinite(Date.parse(date)))
+    (legacySlashCommentedOffset || withSeconds || tClock || earlyCalendar || unprefixedComment || !Number.isFinite(Date.parse(date)))
   if (unprefixedOffset && (trailingZones || recoverUnprefixed)) {
     // Colon-adjacent comments survive as spaces. Drop them with the '(' marks.
     normalizedSuffix = ` ${sign}${joinedUnprefixed}${trailingZones ? ' GMT' : ''}`
