@@ -24,19 +24,20 @@ CLAUSE_KIND = "clause"
 _CLOCK = r"\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?"
 _WHOLE_NUMERIC_OFFSET = r"[+-]\d{2}(?::?\d{2}){0,2}"
 _NUMERIC_OFFSET = rf"{_WHOLE_NUMERIC_OFFSET}(?:[.,]\d+)?"
-_OFFSET_WHITESPACE = r"[\s\ufeff]*"
-_OFFSET_SUFFIX = re.compile(rf"{_OFFSET_WHITESPACE}({_WHOLE_NUMERIC_OFFSET})(?:[.,](\d+))?")
-_UTC_SUFFIX = re.compile(rf"{_OFFSET_WHITESPACE}[Zz]")
+_TIMESTAMP_WHITESPACE = r"[\s\ufeff]"
+_OFFSET_SUFFIX = re.compile(rf"{_TIMESTAMP_WHITESPACE}*({_WHOLE_NUMERIC_OFFSET})(?:[.,](\d+))?")
+_UTC_SUFFIX = re.compile(rf"{_TIMESTAMP_WHITESPACE}*[Zz]")
 _ZONED_SLASH_CLOCK_PREFIX = re.compile(
-    r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:\s*[/Tt]\s*|\s+)"
-    rf"(?={_CLOCK}(?:[.,]\d+)?{_OFFSET_WHITESPACE}(?:[Zz]|{_NUMERIC_OFFSET})$)"
+    r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
+    rf"(?:{_TIMESTAMP_WHITESPACE}*[/Tt]{_TIMESTAMP_WHITESPACE}*|{_TIMESTAMP_WHITESPACE}+)"
+    rf"(?={_CLOCK}(?:[.,]\d+)?{_TIMESTAMP_WHITESPACE}*(?:[Zz]|{_NUMERIC_OFFSET})$)"
 )
 _EXPANDED_YEAR = re.compile(r"[+-][0-9]{6}(?=-|[0-9]|W)")
 _TIMESTAMP_CLOCK = re.compile(
     r"(\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?))"
     # Only ASCII digits are ambiguous after an extended week weekday.
-    rf"(\s+|[^0-9]|(?<!-W\d{{2}}-[1-7])[0-9])({_CLOCK})"
-    rf"(?:[.,](\d+)|(?=$|{_OFFSET_WHITESPACE}(?:[Zz]|{_NUMERIC_OFFSET})$))"
+    rf"({_TIMESTAMP_WHITESPACE}+|[^0-9]|(?<!-W\d{{2}}-[1-7])[0-9])({_CLOCK})"
+    rf"(?:[.,](\d+)|(?=$|{_TIMESTAMP_WHITESPACE}*(?:[Zz]|{_NUMERIC_OFFSET})$))"
 )
 
 
