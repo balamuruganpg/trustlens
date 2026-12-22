@@ -33,6 +33,19 @@ _ZONED_SLASH_CLOCK_PREFIX = re.compile(
     rf"(?:{_TIMESTAMP_WHITESPACE}*[/Tt]{_TIMESTAMP_WHITESPACE}*|{_TIMESTAMP_WHITESPACE}+)"
     rf"(?={_CLOCK}(?:[.,]\d+)?{_TIMESTAMP_WHITESPACE}*(?:[Zz]|{_NUMERIC_OFFSET})$)"
 )
+# Slash-clock offsets that may precede UT/UTC/GMT, including a one-digit minute (`+00:5`).
+_SLASH_ZONE_WORD_OFFSET = rf"[+-](?:{_CLOCK}|\d{{2}}:\d)(?:[.,]\d+)?"
+_SLASH_ZONE_WORD = re.compile(
+    rf"(?P<head>(?:\d{{4}}/\d{{1,2}}/\d{{1,2}}|\d{{1,2}}/\d{{1,2}}/\d{{4}})"
+    rf"(?:{_TIMESTAMP_WHITESPACE}*[Tt/]{_TIMESTAMP_WHITESPACE}*|{_TIMESTAMP_WHITESPACE}+)"
+    rf"{_CLOCK}(?:[.,]\d+)?)"
+    rf"(?:{_TIMESTAMP_WHITESPACE}*(?P<off>{_SLASH_ZONE_WORD_OFFSET}))?"
+    rf"{_TIMESTAMP_WHITESPACE}*(?P<zone>GMT|UTC|UT)\Z",
+    re.IGNORECASE,
+)
+_OFFSET_FIELDS = re.compile(
+    r"([+-])(\d{2})(?::?(\d{1,2})(?::?(\d{2}))?)?(?:[.,]\d+)?\Z"
+)
 _EXPANDED_YEAR = re.compile(r"[+-][0-9]{6}(?=-|[0-9]|W)")
 _TIMESTAMP_CLOCK = re.compile(
     r"(\d{4}(?:-\d{2}-\d{2}|\d{4}|-W\d{2}(?:-[1-7])?|W\d{2}[1-7]?))"
@@ -73,6 +86,37 @@ def _subtract_offset_fraction(clock: str, offset: str, sign: str) -> tuple[int, 
     return carry, remainder.rstrip("0")
 
 
+def _offset_within_day(offset: str) -> bool:
+    """True when the offset's whole seconds are strictly inside one day.
+
+    A trailing zone word drops an in-range offset. ``+24:00`` and ``+23:59:60``
+    are not in range, and those timestamps stay unparsed.
+    """
+    fields = _OFFSET_FIELDS.fullmatch(offset)
+    if fields is None:
+        return False
+    hours = int(fields.group(2))
+    minutes = int(fields.group(3) or 0)
+    seconds = int(fields.group(4) or 0)
+    return hours * 3600 + minutes * 60 + seconds < 86_400
+
+
+def _fold_slash_zone_word(text: str) -> str:
+    """Fold a trailing UT/UTC/GMT on a slash clock into Z.
+
+    A bare zone word is the same UTC suffix as Z. When a numeric offset
+    precedes the word and is in range, the word drops that offset and the
+    clock stays on UTC. Out-of-range offsets are left unchanged.
+    """
+    match = _SLASH_ZONE_WORD.fullmatch(text)
+    if match is None:
+        return text
+    offset = match.group("off")
+    if offset is not None and not _offset_within_day(offset):
+        return text
+    return f"{match.group('head')}Z"
+
+
 def _offset_specifies_seconds(offset: str) -> bool:
     """True when the offset spells hour, minute, and second fields.
 
@@ -88,6 +132,7 @@ def _offset_specifies_seconds(offset: str) -> bool:
 def _normalize_history_timestamp(value: str) -> tuple[datetime, int, str] | None:
     """Resolve the UTC clock, calendar year and fractional digits of a stored timestamp."""
     text = _TIMESTAMP_EDGE_WHITESPACE.sub("", value)
+    text = _fold_slash_zone_word(text)
     if slash_day := _ZONED_SLASH_CLOCK_PREFIX.match(text):
         first, second, third = slash_day[1].split("/")
         year, month, day = (first, second, third) if len(first) == 4 else (third, first, second)

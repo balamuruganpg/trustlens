@@ -59,7 +59,9 @@ const SIGNED_ZONE_COMMENTS = new RegExp(
 const OFFSET = String.raw`[+-](?:${CLOCK}|\d{2}:\d)(?:[.,]\d+)?`
 const ZONED_SLASH_CLOCK_PREFIX = new RegExp(
   String.raw`^(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:${WHITESPACE}*[/Tt]${WHITESPACE}*|${WHITESPACE}+)` +
-  String.raw`(?=${CLOCK}(?:[.,]\d+)?${WHITESPACE}*(?:[Zz]|${OFFSET}(?:${WHITESPACE}*${UTC_ZONE_NAME})?)(?:${ZONE_LABEL})?$)`, 'su',
+  // A bare UT/UTC/GMT suffix is the same UTC mark as Z. An offset may still precede it.
+  String.raw`(?=${CLOCK}(?:[.,]\d+)?${WHITESPACE}*(?:[Zz]|${UTC_ZONE_NAME}|${OFFSET}(?:${WHITESPACE}*${UTC_ZONE_NAME})?)(?:${ZONE_LABEL})?$)`,
+  'su',
 )
 // A comment beside a colon is whitespace in the marked string, same as the named-offset scanner.
 const SHORT_COLON_OFFSET = `${SHORT_OFFSET_FIELD}${FIELD_GAP}:${FIELD_GAP}${SHORT_OFFSET_FIELD}`
@@ -267,9 +269,12 @@ function normalizeCommentsAndZones(
   const legacySlashOffsetFraction = legacySlashClock &&
     unprefixedOffsetFractionFollowsComment(marked.slice(clockEnd), date.slice(clockEnd))
   // Recover comments anywhere in numeric offsets of explicit slash clocks, including fractions.
+  // Keep a trailing zone word in the shape check. A comment inside the fraction must still
+  // reach the path that drops that in-range offset and keeps the UTC clock.
   const legacySlashCommentedOffset = legacySlashClock && suffixComment && joinedUnprefixed &&
-    !trailingZones &&
-    ZONED_SLASH_CLOCK_PREFIX.test(`${dayAndClock} ${sign}${joinedUnprefixed}`)
+    ZONED_SLASH_CLOCK_PREFIX.test(
+      `${dayAndClock} ${sign}${joinedUnprefixed}${trailingZones ? ` ${trailingZones}` : ''}`,
+    )
   const legacySlashOffset = legacySlashOffsetFraction || legacySlashCommentedOffset
   if (!isoClock && !monthNameClock && !fractionComment && !dayComment && !legacySlashOffset) return date
   if (!plainClock && !monthNameClock && !clockComment && !legacySlashOffset) return date
