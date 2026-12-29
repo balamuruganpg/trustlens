@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, Context, Decimal
 from pathlib import Path
 from typing import Any, Literal
+
+from . import legacy_timestamps
+from .legacy_timestamps import parse_legacy_timestamp, strip_edge_comments
 
 Table = Literal["scans", "traces"]
 MAX_SQLITE_INTEGER = 2**63 - 1
@@ -130,7 +136,24 @@ def _offset_specifies_seconds(offset: str) -> bool:
 
 
 def _normalize_history_timestamp(value: str) -> tuple[datetime, int, str] | None:
-    """Resolve the UTC clock, calendar year and fractional digits of a stored timestamp."""
+    """Resolve the UTC clock, calendar year and fractional digits of a stored timestamp.
+
+    ISO forms come first. Next, a timestamp with a comment at either end is
+    retried without it. Last come the legacy forms Case Files reads through
+    ``Date.parse``, such as ``Sat, 28 Nov 2026 12:00:00 GMT``. Each fallback
+    applies only when the earlier rules reject the text, so ISO results never
+    change.
+    """
+    if (normalized := _normalize_iso_timestamp(value)) is not None:
+        return normalized
+    text = _TIMESTAMP_EDGE_WHITESPACE.sub("", value)
+    uncommented = strip_edge_comments(text)
+    if uncommented != text and (normalized := _normalize_iso_timestamp(uncommented)) is not None:
+        return normalized
+    return parse_legacy_timestamp(_TIMESTAMP_EDGE_WHITESPACE.sub("", uncommented))
+
+
+def _normalize_iso_timestamp(value: str) -> tuple[datetime, int, str] | None:
     text = _TIMESTAMP_EDGE_WHITESPACE.sub("", value)
     text = _fold_slash_zone_word(text)
     if slash_day := _ZONED_SLASH_CLOCK_PREFIX.match(text):
@@ -227,6 +250,69 @@ def _activity_day(value: str) -> str:
     return f"{year:04d}{timestamp.date().isoformat()[4:]}"
 
 
+# Each row caches the two derivations of its created_at. The history lists then
+# read the newest rows from an index, and the overview groups rows in SQLite,
+# instead of normalizing every stored timestamp in Python on every request.
+# NULL means "derive in the query": a writer that changes created_at (or a scan's
+# kind) clears both columns through a pure-SQL trigger. Startup fills NULL
+# columns, and recomputes every listed row when the derivation fingerprint
+# changes, so a changed timestamp rule also reaches old rows.
+_HISTORY_COLUMNS = ("history_key", "activity_day")
+# Only these rows appear in a history list or in the overview.
+_LISTED_ROWS: dict[Table, str] = {"scans": f"kind = '{CASE_KIND}'", "traces": "1"}
+
+
+def _derivation_fingerprint() -> int | None:
+    """Identify the code that derives the cached history columns.
+
+    The value is kept in ``PRAGMA user_version``. Editing this module or
+    ``legacy_timestamps``, or running another Python whose ``datetime``, ``re``
+    and ``decimal`` rules the derivation relies on, recomputes every listed row
+    at the next startup. ``None`` (source unreadable) recomputes at every startup.
+    """
+    try:
+        source = b"".join(
+            Path(module).read_bytes() for module in (__file__, legacy_timestamps.__file__)
+        )
+    except OSError:
+        return None
+    digest = hashlib.sha256(source + sys.version.encode()).digest()
+    # A positive 31-bit value, never 0: a database that predates the cache reads 0.
+    return 1 + int.from_bytes(digest[:4], "big") % (2**31 - 1)
+
+
+def _history_columns(created_at: object) -> tuple[str | None, str | None]:
+    """The cached sort key and activity day for one stored timestamp.
+
+    ``(None, None)`` leaves the row to the in-query derivation, which reports a
+    failure exactly as an uncached list or overview request did.
+    """
+    if not isinstance(created_at, str):
+        return None, None
+    try:
+        return _history_timestamp(created_at), _activity_day(created_at)
+    except Exception:  # noqa: BLE001 - filling a cache must not fail startup or an insert
+        return None, None
+
+
+@dataclass(frozen=True)
+class ActivityGroup:
+    """Listed rows of one table that share an activity day, flag, and categories."""
+
+    table: Table
+    day: str
+    flagged: bool
+    categories: Any
+    rows: int
+
+
+@dataclass(frozen=True)
+class Activity:
+    groups: list[ActivityGroup]
+    # Scores added one row at a time in ID order, as the per-row overview did.
+    score_totals: dict[Table, float]
+
+
 class Database:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -271,6 +357,71 @@ class Database:
                         """
                     )
                 self._ensure_scan_columns(connection)
+                self._ensure_history_columns(connection)
+
+    def _ensure_history_columns(self, connection: sqlite3.Connection) -> None:
+        for table in ("scans", "traces"):
+            columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+            for column in _HISTORY_COLUMNS:
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS scans_history ON scans(kind, history_key, id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS traces_history ON traces(history_key, id)"
+        )
+        # Plain SQL, so any writer (sqlite3 shell, a test, another tool) clears
+        # the cache without needing TrustLens's Python functions.
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS scans_history_stale
+            AFTER UPDATE OF created_at, kind ON scans
+            BEGIN
+                UPDATE scans SET history_key = NULL, activity_day = NULL
+                WHERE id = NEW.id;
+            END
+            """
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS traces_history_stale
+            AFTER UPDATE OF created_at ON traces
+            BEGIN
+                UPDATE traces SET history_key = NULL, activity_day = NULL
+                WHERE id = NEW.id;
+            END
+            """
+        )
+        fingerprint = _derivation_fingerprint()
+        (stored,) = connection.execute("PRAGMA user_version").fetchone()
+        rederive = fingerprint is None or stored != fingerprint
+        for table in ("scans", "traces"):
+            self._reconcile_history_columns(connection, table, rederive)
+        if fingerprint is not None and stored != fingerprint:
+            connection.execute(f"PRAGMA user_version = {fingerprint}")
+
+    def _reconcile_history_columns(
+        self, connection: sqlite3.Connection, table: Table, rederive: bool
+    ) -> None:
+        """Fill missing cached derivations, or recompute all of them after a rule change."""
+        # Every writer sets or clears the two columns together, so the indexed
+        # history_key column finds the rows that need filling.
+        missing = "" if rederive else "AND history_key IS NULL"
+        rows = connection.execute(
+            f"""
+            SELECT id, created_at, history_key, activity_day
+            FROM {table} WHERE {_LISTED_ROWS[table]} {missing}
+            """
+        ).fetchall()
+        stale = [
+            (*fresh, row_id)
+            for row_id, created_at, *cached in rows
+            if (fresh := _history_columns(created_at)) != tuple(cached)
+        ]
+        connection.executemany(
+            f"UPDATE {table} SET history_key = ?, activity_day = ? WHERE id = ?", stale
+        )
 
     def _ensure_scan_columns(self, connection: sqlite3.Connection) -> None:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(scans)")}
@@ -321,8 +472,11 @@ class Database:
         with self._connection() as connection, connection:
             cursor = connection.execute(
                 f"""
-                INSERT INTO {table} (payload, score, flagged, categories, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO {table} (
+                    payload, score, flagged, categories, created_at,
+                    history_key, activity_day
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload,
@@ -330,6 +484,7 @@ class Database:
                     result["flagged"],
                     json.dumps(result["categories"]),
                     created_at,
+                    *_history_columns(created_at),
                 ),
             )
             return {"id": cursor.lastrowid, "created_at": created_at, **result}
@@ -358,9 +513,9 @@ class Database:
                         """
                         INSERT INTO scans (
                             payload, score, flagged, categories, created_at,
-                            kind, parent_id, body_text
+                            kind, parent_id, body_text, history_key, activity_day
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             payload,
@@ -371,6 +526,7 @@ class Database:
                             kind,
                             parent_id,
                             text,
+                            *_history_columns(created_at),
                         ),
                     )
                     row_id = cursor.lastrowid
@@ -423,30 +579,41 @@ class Database:
         return self._scan_result(row) if row is not None else None
 
     def list(self, table: Table, limit: int) -> list[dict[str, Any]]:
+        if table == "scans":
+            # Clause rows are evidence inside a dissection, not cases.
+            columns = "id, created_at, payload, kind, parent_id, body_text"
+            where, params, read = "WHERE kind = ?", (CASE_KIND,), self._scan_result
+        else:
+            columns, where, params, read = "id, created_at, payload", "", (), self._trace_result
+        uncached = f"{where} {'AND' if where else 'WHERE'} history_key IS NULL"
         with self._connection() as connection:
             connection.create_function(
                 "history_timestamp", 1, _history_timestamp, deterministic=True
             )
-            if table == "scans":
-                # Clause rows are evidence inside a dissection, not cases.
-                rows = connection.execute(
-                    """
-                    SELECT id, created_at, payload, kind, parent_id, body_text
-                    FROM scans
-                    WHERE kind = ?
-                    ORDER BY history_timestamp(created_at) DESC, id DESC LIMIT ?
-                    """,
-                    (CASE_KIND, limit),
+            # One read snapshot covers the cache check and the page it selects.
+            connection.execute("BEGIN")
+            try:
+                (has_uncached,) = connection.execute(
+                    f"SELECT EXISTS(SELECT 1 FROM {table} {uncached})", params
+                ).fetchone()
+                # Fresh keys: walk the history index from the newest row and stop
+                # at the limit. Otherwise derive the missing keys in the query.
+                # Both orders are the same, because a stored key is the derivation.
+                key = (
+                    "COALESCE(history_key, history_timestamp(created_at))"
+                    if has_uncached
+                    else "history_key"
                 )
-                return [self._scan_result(row) for row in rows]
-            rows = connection.execute(
-                """
-                SELECT id, created_at, payload FROM traces
-                ORDER BY history_timestamp(created_at) DESC, id DESC LIMIT ?
-                """,
-                (limit,),
-            )
-            return [self._trace_result(row) for row in rows]
+                rows = connection.execute(
+                    f"""
+                    SELECT {columns} FROM {table} {where}
+                    ORDER BY {key} DESC, id DESC LIMIT ?
+                    """,
+                    (*params, limit),
+                ).fetchall()
+            finally:
+                connection.rollback()
+            return [read(row) for row in rows]
 
     def get(self, table: Table, row_id: int) -> dict[str, Any] | None:
         if isinstance(row_id, bool) or not MIN_SQLITE_INTEGER <= row_id <= MAX_SQLITE_INTEGER:
@@ -460,21 +627,49 @@ class Database:
             ).fetchone()
             return self._trace_result(row) if row is not None else None
 
-    def activity(self) -> Iterator[tuple[Table, float, bool, list[str], str]]:
+    def activity(self) -> Activity:
+        """Group the listed rows by activity day, flag, and stored categories.
+
+        A group holds rows whose overview contribution is identical. Rows with
+        equal ``flagged`` values share a truth value, and rows with equal
+        ``categories`` text decode to the same list.
+        """
         with self._connection() as connection:
-            rows = connection.execute(
-                """
-                SELECT 'scans', score, flagged, categories, created_at
-                FROM scans
-                WHERE kind = ?
-                UNION ALL
-                SELECT 'traces', score, flagged, categories, created_at
-                FROM traces
-                """,
-                (CASE_KIND,),
+            connection.create_function(
+                "history_activity_day", 1, _activity_day, deterministic=True
             )
-            for kind, score, flagged, categories, created_at in rows:
-                yield kind, score, bool(flagged), json.loads(categories), _activity_day(created_at)
+            connection.execute("BEGIN")
+            try:
+                grouped = connection.execute(
+                    f"""
+                    SELECT 'scans' AS source,
+                        COALESCE(activity_day, history_activity_day(created_at)) AS day,
+                        flagged, categories, COUNT(*)
+                    FROM scans WHERE {_LISTED_ROWS["scans"]}
+                    GROUP BY day, flagged, categories
+                    UNION ALL
+                    SELECT 'traces' AS source,
+                        COALESCE(activity_day, history_activity_day(created_at)) AS day,
+                        flagged, categories, COUNT(*)
+                    FROM traces WHERE {_LISTED_ROWS["traces"]}
+                    GROUP BY day, flagged, categories
+                    """
+                ).fetchall()
+                score_totals: dict[Table, float] = {}
+                for table in ("scans", "traces"):
+                    total = 0.0
+                    for (score,) in connection.execute(
+                        f"SELECT score FROM {table} WHERE {_LISTED_ROWS[table]} ORDER BY id"
+                    ):
+                        total += score
+                    score_totals[table] = total
+            finally:
+                connection.rollback()
+        groups = [
+            ActivityGroup(table, day, bool(flagged), json.loads(categories), rows)
+            for table, day, flagged, categories, rows in grouped
+        ]
+        return Activity(groups, score_totals)
 
     @staticmethod
     def _scan_result(row: tuple[Any, ...]) -> dict[str, Any]:

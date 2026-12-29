@@ -1,7 +1,19 @@
 import { useRef, useState, type KeyboardEvent } from 'react'
-import { Bar, BarChart, CartesianGrid, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  RechartsThemeProvider,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts'
 import { COMPARE_ALPHA, errorMessage, postCompare, type CompareResult } from '../api'
 import { Button, EmptyState, ErrorState, GateBadge, LoadingState, Panel, TextArea } from '../components/ui'
+import { chartTheme } from '../lib/chartTheme'
 import { EXAMPLE_COMPARISON } from '../lib/exampleComparison'
 import { formatCount, formatP, formatScore, formatSigned } from '../lib/format'
 import { parseScoreList } from '../lib/scores'
@@ -270,34 +282,36 @@ export function ComparePage() {
                     API. A negative bar means the candidate scored lower for that pair.
                   </p>
                   <div className="h-80 w-full min-w-0" role="group" aria-label="Paired differences">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={rows} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
-                        <CartesianGrid stroke="var(--line)" />
-                        <XAxis dataKey="pair" tick={axisTick} tickFormatter={(value) => String(value)} />
-                        <YAxis
-                          domain={domain}
-                          width={80}
-                          tick={axisTick}
-                          tickFormatter={(value) => Math.abs(Number(value)) >= 10000 ? Number(value).toExponential(1) : Number(value).toFixed(2)}
-                        />
-                        <Tooltip
-                          formatter={(value) => [formatSigned(typeof value === 'number' ? value : Number(value)), 'Difference']}
-                          labelFormatter={(label) => `Pair ${label}`}
-                        />
-                        <ReferenceLine y={0} stroke="var(--chart-2)" />
-                        <ReferenceLine
-                          y={view.result.mean_diff}
-                          stroke="var(--chart-3)"
-                          strokeDasharray="4 4"
-                          label={{ value: 'Mean difference', fill: 'var(--chart-3)', fontSize: 11 }}
-                        />
-                        <Bar dataKey="diff" name="Difference" radius={[3, 3, 0, 0]} maxBarSize={36} minPointSize={2} isAnimationActive={false}>
-                          {rows.map((row) => (
-                            <Cell key={row.pair} fill={row.fill} />
-                          ))}
-                        </Bar>
-                      </BarChart>
-                    </ResponsiveContainer>
+                    <RechartsThemeProvider value={chartTheme}>
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={rows} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+                          <CartesianGrid stroke="var(--line)" />
+                          <XAxis dataKey="pair" tick={axisTick} tickFormatter={(value) => String(value)} />
+                          <YAxis
+                            domain={domain}
+                            width={80}
+                            tick={axisTick}
+                            tickFormatter={(value) => Math.abs(Number(value)) >= 10000 ? Number(value).toExponential(1) : Number(value).toFixed(2)}
+                          />
+                          <Tooltip
+                            formatter={(value) => [formatSigned(typeof value === 'number' ? value : Number(value)), 'Difference']}
+                            labelFormatter={(label) => `Pair ${label}`}
+                          />
+                          <ReferenceLine y={0} stroke="var(--chart-2)" />
+                          <ReferenceLine
+                            y={view.result.mean_diff}
+                            stroke="var(--chart-3)"
+                            strokeDasharray="4 4"
+                            label={{ value: 'Mean difference', fill: 'var(--chart-3)', fontSize: 11 }}
+                          />
+                          <Bar dataKey="diff" name="Difference" radius={[3, 3, 0, 0]} maxBarSize={36} minPointSize={2} isAnimationActive={false}>
+                            {rows.map((row) => (
+                              <Cell key={row.pair} fill={row.fill} />
+                            ))}
+                          </Bar>
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </RechartsThemeProvider>
                   </div>
                   <p className="mt-3 flex flex-wrap items-center gap-4 text-xs text-muted">
                     <span className="inline-flex items-center gap-1.5">

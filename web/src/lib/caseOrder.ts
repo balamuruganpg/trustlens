@@ -1,3 +1,5 @@
+import { isCalendarDay } from './calendarFields.ts'
+
 type CaseOrder = { id: string; created_at: string }
 
 const CLOCK = String.raw`\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?`
@@ -111,7 +113,7 @@ const STORED_TIMESTAMP = new RegExp(
   'su',
 )
 const ZONELESS_TIMESTAMP = new RegExp(String.raw`^(${CALENDAR_DAY})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$`)
-const SUB_MILLISECOND_DIGITS = new RegExp(String.raw`(?<=(?:[Tt/.]|${WHITESPACE})\d{1,2}:\d{2}:\d{2}\.\d{3})\d+`, 'u')
+const SUB_MILLISECOND_DIGITS = new RegExp(String.raw`(?<=(?:^|[Tt/.]|${WHITESPACE})\d{1,2}:\d{2}:\d{2}\.\d{3})\d+`, 'u')
 const DATE_LIMIT_MILLISECONDS = 8_640_000_000_000_000
 const GREGORIAN_CYCLE_MILLISECONDS = 146_097 * 86_400_000
 
@@ -603,6 +605,9 @@ export function parseStoredTimestamp(iso: string): [milliseconds: number, remain
   let milliseconds = Date.parse(utcDate)
   if (Number.isNaN(milliseconds) && (offsetSeconds || signedOffsetFraction)) milliseconds = parseBoundaryTimestamp(utcDate)
   if (Number.isNaN(milliseconds)) return null
+  // Date.parse rolls a day past the month's end into the next month. The server
+  // keeps those timestamps unparsed.
+  if (!isCalendarDay(utcDate)) return null
   milliseconds -= offsetSeconds * 1000
 
   // Align the clock and offset fractions so subtraction keeps every digit.

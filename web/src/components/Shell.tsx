@@ -1,9 +1,9 @@
-import { useEffect } from 'react'
+import { Suspense, useEffect } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { getHealth } from '../api'
 import { useAsync } from '../lib/useAsync'
 import { useTheme, type Theme } from '../lib/theme'
-import { ErrorBoundary } from './ui'
+import { ErrorBoundary, LoadingState } from './ui'
 
 const NAV = [
   {
@@ -179,7 +179,9 @@ export function Shell() {
         <main id="content" className="px-5 py-6 sm:px-8">
           <div className="mx-auto max-w-6xl">
             <ErrorBoundary key={pathname}>
-              <Outlet />
+              <Suspense fallback={<LoadingState label={`Loading ${page.label}…`} />}>
+                <Outlet />
+              </Suspense>
             </ErrorBoundary>
           </div>
         </main>

@@ -38,25 +38,29 @@ class Overview:
 def overview(db: Database) -> Overview:
     scans, traces = Summary(), Summary()
     totals = {"scans": scans, "traces": traces}
-    scores = {"scans": 0.0, "traces": 0.0}
     categories: Counter[str] = Counter()
     days: dict[str, Day] = {}
 
-    for kind, score, flagged, row_categories, date in db.activity():
-        summary = totals[kind]
-        summary.total += 1
+    activity = db.activity()
+    # Each group stands for `group.rows` rows that contribute identically.
+    for group in activity.groups:
+        rows, flagged = group.rows, group.rows if group.flagged else 0
+        summary = totals[group.table]
+        summary.total += rows
         summary.flagged += flagged
-        scores[kind] += score
-        categories.update(set(row_categories))
+        # A category counts once per row, however often that row repeats it.
+        categories.update(dict.fromkeys(set(group.categories), rows))
 
-        day = days.setdefault(date, Day(date))
-        day.scans += kind == "scans"
-        day.traces += kind == "traces"
+        day = days.setdefault(group.day, Day(group.day))
+        if group.table == "scans":
+            day.scans += rows
+        else:
+            day.traces += rows
         day.flagged += flagged
 
     for kind, summary in totals.items():
         if summary.total:
-            summary.avg_score = scores[kind] / summary.total
+            summary.avg_score = activity.score_totals[kind] / summary.total
 
     return Overview(
         scans=scans,
