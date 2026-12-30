@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import sys
@@ -75,6 +76,29 @@ class ParentScanNotFound(Exception):
 
 class ClauseParentRejected(Exception):
     """parent_id refers to a clause scan, which cannot own further clauses."""
+
+
+def _stored_json(text: object) -> Any:
+    """Decode a stored JSON column. Text that no longer decodes is a database failure."""
+    try:
+        return json.loads(text)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise DatabaseFailure("Database error") from exc
+
+
+def _stored_result(payload: object) -> dict[str, Any]:
+    """The stored payload object and its ``result`` object."""
+    stored = _stored_json(payload)
+    if not isinstance(stored, dict) or not isinstance(stored.get("result"), dict):
+        raise DatabaseFailure("Database error")
+    return stored
+
+
+def _stored_categories(text: object) -> list[str]:
+    categories = _stored_json(text)
+    if not isinstance(categories, list) or not all(isinstance(item, str) for item in categories):
+        raise DatabaseFailure("Database error")
+    return categories
 
 
 def _translate(exc: sqlite3.OperationalError) -> Exception:
@@ -675,12 +699,17 @@ class Database:
                     for (score,) in connection.execute(
                         f"SELECT score FROM {table} WHERE {_LISTED_ROWS[table]} ORDER BY id"
                     ):
+                        # SQLite keeps text, blobs and IEEE infinity in a REAL column.
+                        if not isinstance(score, (int, float)) or not math.isfinite(score):
+                            raise DatabaseFailure("Database error")
                         total += score
+                    if not math.isfinite(total):
+                        raise DatabaseFailure("Database error")
                     score_totals[table] = total
             finally:
                 connection.rollback()
         groups = [
-            ActivityGroup(table, day, bool(flagged), json.loads(categories), rows)
+            ActivityGroup(table, day, bool(flagged), _stored_categories(categories), rows)
             for table, day, flagged, categories, rows in grouped
         ]
         return Activity(groups, score_totals)
@@ -688,7 +717,7 @@ class Database:
     @staticmethod
     def _scan_result(row: tuple[Any, ...]) -> dict[str, Any]:
         row_id, created_at, payload, kind, parent_id, body_text = row
-        stored = json.loads(payload)
+        stored = _stored_result(payload)
         request = stored.get("request")
         if isinstance(body_text, str):
             text = body_text
@@ -710,7 +739,7 @@ class Database:
     @staticmethod
     def _trace_result(row: tuple[int, str, str]) -> dict[str, Any]:
         row_id, created_at, payload = row
-        result = json.loads(payload)["result"]
+        result = _stored_result(payload)["result"]
         if isinstance(label := result.get("trace_id"), str):
             # Rows saved before label validation can contain unpaired surrogates.
             result["trace_id"] = re.sub(r"[\ud800-\udfff]", "\ufffd", label)

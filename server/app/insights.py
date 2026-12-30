@@ -1,5 +1,6 @@
 """Aggregate scores, categories and daily activity across the two histories."""
 
+import re
 from collections import Counter
 from dataclasses import dataclass
 
@@ -33,6 +34,18 @@ class Overview:
     traces: Summary
     categories: list[CategoryCount]
     trend: list[Day]
+
+
+# An activity day is "<year>-MM-DD". Year -1 is spelled "-001", year 10000 "10000".
+_ACTIVITY_DAY = re.compile(r"(-?\d+)-(.*)", re.ASCII | re.DOTALL)
+
+
+def _chronological(date: str) -> tuple[int, int, str]:
+    """Order trend days by numeric year, so year 10000 follows year 9999."""
+    if day := _ACTIVITY_DAY.fullmatch(date):
+        return (0, int(day[1]), day[2])
+    # A created_at that no timestamp rule reads keeps its raw bucket, after the dates.
+    return (1, 0, date)
 
 
 def overview(db: Database) -> Overview:
@@ -69,5 +82,5 @@ def overview(db: Database) -> Overview:
             CategoryCount(category, count)
             for category, count in sorted(categories.items(), key=lambda item: (-item[1], item[0]))
         ],
-        trend=[days[date] for date in sorted(days)],
+        trend=[days[date] for date in sorted(days, key=_chronological)],
     )

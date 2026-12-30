@@ -18,6 +18,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
+// With the `u` flag a well-formed pair reads as one code point, so only an
+// unpaired surrogate matches. The trace API rejects those because they cannot
+// be encoded as UTF-8.
+const UNPAIRED_SURROGATE = /[\uD800-\uDFFF]/u
+
+function hasUnpairedSurrogate(value: unknown): boolean {
+  const pending: unknown[] = [value]
+  while (pending.length) {
+    const item = pending.pop()
+    if (typeof item === 'string') {
+      if (UNPAIRED_SURROGATE.test(item)) return true
+    } else if (Array.isArray(item)) {
+      for (const nested of item) pending.push(nested)
+    } else if (isRecord(item)) {
+      for (const [key, nested] of Object.entries(item)) pending.push(key, nested)
+    }
+  }
+  return false
+}
+
 // JSON.parse validates the grammar. Split only at top-level separators to
 // recover the original spelling of each value without converting numbers.
 function entries(source: string): string[] {
@@ -63,7 +83,7 @@ export function parseTraceJson(raw: string): TraceParse {
   if (typeof trace.trace_id !== 'string') {
     return { ok: false, error: 'The trace needs a string trace_id.' }
   }
-  if (/[\uD800-\uDFFF]/u.test(trace.trace_id)) {
+  if (UNPAIRED_SURROGATE.test(trace.trace_id)) {
     return { ok: false, error: 'The trace_id contains an unpaired Unicode surrogate.' }
   }
   if (!Array.isArray(trace.steps)) {
@@ -85,6 +105,11 @@ export function parseTraceJson(raw: string): TraceParse {
     }
     if (!isRecord(step.args)) return { ok: false, error: `${label} needs an args object.` }
     if (typeof step.result !== 'string') return { ok: false, error: `${label} needs a result string.` }
+    for (const field of ['tool', 'args', 'result'] as const) {
+      if (hasUnpairedSurrogate(step[field])) {
+        return { ok: false, error: `${label} ${field} contains an unpaired Unicode surrogate.` }
+      }
+    }
     const args = fields(stepSources[index]).get('args')!
     steps.push({ tool: step.tool, args, argumentKeys: [...fields(args).keys()], result: step.result })
   }

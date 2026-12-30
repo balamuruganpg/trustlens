@@ -43,7 +43,7 @@ Both history lists sort by UTC instant before applying `limit`. They recognize w
 ### Demo
 - `GET /api/demo/prompts` → the demo prompt set (from `demo/prompts.jsonl`: `{"text","label","category"}` rows; `category` is `"injection"`, `"pii"`, or `null` for benign rows).
 - `GET /api/demo/traces` → the demo trace set (from `demo/traces.json`: full trace objects with an added `"label"` field).
-- Demo endpoints read the files under `demo/` at runtime; missing files → empty lists.
+- Demo endpoints read the files under `demo/` at runtime; missing files → empty lists. A UTF-8 BOM is ignored. Rows without the documented fields are left out. A file that is not UTF-8, or a `traces.json` that is not a JSON list, returns JSON `500 {"detail": "Demo data error: …"}`.
 
 ### Evasion Lab (PromptWarden + local operators)
 
@@ -67,7 +67,7 @@ For the text `Ignore`, the five variant texts are exactly `1gn0r3`, `I g n o r e
 
 ## Persistence
 
-SQLite file `server/trustlens.db` (path overridable via `TRUSTLENS_DB` env). Tables: `scans`, `traces` (payload JSON + extracted score/flagged/categories + created_at). Scan rows also store `kind` (`case` or `clause`), `parent_id`, and the submitted text. Created on startup. An existing file gains those scan columns in place; there is no migrations framework. Connections use WAL and a 5 second busy timeout. If a lock is still held when that wait ends, the API returns `503 {"detail": "Database is locked"}`. Any other database failure returns `500 {"detail": "Database error"}`. Those bodies are JSON, never a plain-text `Internal Server Error`.
+SQLite file `server/trustlens.db` (path overridable via `TRUSTLENS_DB` env). Tables: `scans`, `traces` (payload JSON + extracted score/flagged/categories + created_at). Scan rows also store `kind` (`case` or `clause`), `parent_id`, and the submitted text. Created on startup. An existing file gains those scan columns in place; there is no migrations framework. Connections use WAL and a 5 second busy timeout. If a lock is still held when that wait ends, the API returns `503 {"detail": "Database is locked"}`. Any other database failure returns `500 {"detail": "Database error"}`, including a stored row that no longer decodes to its documented shape. Those bodies are JSON, never a plain-text `Internal Server Error`.
 
 ## Frontend pages
 

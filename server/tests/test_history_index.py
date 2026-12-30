@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 
 import app.db as db_module
 from app.db import Database, _activity_day, _history_columns, _history_timestamp
-from app.insights import CategoryCount, Day, Overview, Summary, overview
+from app.insights import CategoryCount, Day, Overview, Summary, _chronological, overview
 
 RESULT = {"score": 0.25, "flagged": False, "categories": [], "signals": []}
 
@@ -393,7 +393,7 @@ def _per_row_overview(db: Database) -> Overview:
             CategoryCount(category, count)
             for category, count in sorted(categories.items(), key=lambda item: (-item[1], item[0]))
         ],
-        trend=[days[date] for date in sorted(days)],
+        trend=[days[date] for date in sorted(days, key=_chronological)],
     )
 
 

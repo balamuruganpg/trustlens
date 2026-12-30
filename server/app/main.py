@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -21,6 +21,7 @@ from pydantic import (
     BeforeValidator,
     Field,
     StrictInt,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -277,6 +278,11 @@ async def database_failure(_: Request, error: DatabaseFailure) -> JSONResponse:
     return _database_error(500, "Database error")
 
 
+@app.exception_handler(demo_data.DemoDataError)
+async def demo_data_error(_: Request, error: demo_data.DemoDataError) -> JSONResponse:
+    return JSONResponse(status_code=500, content={"detail": f"Demo data error: {error}"})
+
+
 @app.exception_handler(sqlite3.Error)
 async def sqlite_error(_: Request, error: sqlite3.Error) -> JSONResponse:
     # Backstop for a driver error that escaped the database helper.
@@ -313,6 +319,21 @@ URLInteger = Annotated[StrictInt, BeforeValidator(_parse_url_integer)]
 Limit = Annotated[URLInteger, Query(ge=0, le=MAX_SQLITE_INTEGER)]
 
 
+_Stored = TypeVar("_Stored", bound=BaseModel)
+
+
+def _from_storage(model: type[_Stored], stored: object) -> _Stored:
+    """Validate a response built from stored rows.
+
+    A row that no longer matches its model was corrupted outside the API, so it
+    is a database failure (JSON 500), not an unhandled validation error.
+    """
+    try:
+        return model.model_validate(stored)
+    except ValidationError as exc:
+        raise DatabaseFailure("Database error") from exc
+
+
 def _get_or_404(db: Database, table: Table, row_id: int) -> dict[str, Any]:
     result = db.get(table, row_id)
     if result is None:
@@ -341,12 +362,12 @@ def scan_prompt(body: PromptRequest, db: DB) -> Scan:
 
 @app.get("/api/scans")
 def list_scans(db: DB, limit: Limit = 50) -> ScanList:
-    return ScanList.model_validate({"items": db.list("scans", limit)})
+    return _from_storage(ScanList, {"items": db.list("scans", limit)})
 
 
 @app.get("/api/scans/{id}")
 def get_scan(id: URLInteger, db: DB) -> Scan:
-    return Scan.model_validate(_get_or_404(db, "scans", id))
+    return _from_storage(Scan, _get_or_404(db, "scans", id))
 
 
 @app.post("/api/traces")
@@ -359,12 +380,12 @@ def scan_trace(body: TraceRequest, db: DB) -> Trace:
 
 @app.get("/api/traces")
 def list_traces(db: DB, limit: Limit = 50) -> TraceList:
-    return TraceList.model_validate({"items": db.list("traces", limit)})
+    return _from_storage(TraceList, {"items": db.list("traces", limit)})
 
 
 @app.get("/api/traces/{id}")
 def get_trace(id: URLInteger, db: DB) -> Trace:
-    return Trace.model_validate(_get_or_404(db, "traces", id))
+    return _from_storage(Trace, _get_or_404(db, "traces", id))
 
 
 _compare_router = APIRouter(route_class=_CompareRoute)
