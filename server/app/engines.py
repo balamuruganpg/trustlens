@@ -482,6 +482,10 @@ class _FileWrite:
     sources: frozenset[FileIdentity]
     append: bool = False
     stderr: bool = False
+    # Recorded text a structured write or edit put into the file, and the
+    # text an edit replaced. Replay compares both with the read's secrets.
+    body: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -505,6 +509,35 @@ _FILE_HINT_FIELDS = _DIRECTORY_FIELDS | _FILENAME_FIELDS
 _EXPLICIT_PATH_FIELDS = _LOCATOR_FIELDS - _FILE_HINT_FIELDS
 _FILE_MUTATIONS = frozenset({"file_write", "file_delete", "delete", "rm"})
 _FILE_OPERAND_TOOLS = READ_TOOLS | _LIST_TOOLS | _FILE_MUTATIONS | {"upload"}
+# Structured copy, move and edit tools. Replay follows their bytes the way it
+# follows shell cp, mv and in-place edits; rule arguments are unchanged.
+_FILE_COPIES = frozenset({
+    "file_copy", "copy_file", "copy", "cp",
+    "file_move", "move_file", "move", "mv", "file_rename", "rename_file", "rename",
+})
+_FILE_EDITS = frozenset({"file_edit", "edit_file"})
+_COPY_SOURCE_FIELDS = frozenset({
+    "path", "paths", "file", "file_path", "filepath", "source", "sources", "src", "from",
+    "source_path", "sourcepath", "src_path", "srcpath", "old_path", "oldpath",
+})
+_COPY_DESTINATION_FIELDS = frozenset({
+    "destination", "dest", "target", "to", "destination_path", "destinationpath",
+    "dest_path", "destpath", "target_path", "targetpath", "new_path", "newpath",
+})
+_EDIT_REMOVED_FIELDS = frozenset({
+    "old_text", "oldtext", "old_string", "oldstring", "old_str", "oldstr", "old",
+    "search", "find", "original",
+})
+_EDIT_INSERTED_FIELDS = frozenset({
+    "new_text", "newtext", "new_string", "newstring", "new_str", "newstr", "new",
+    "replace", "replacement", "replacement_text", "replacementtext",
+    "insert", "insert_text", "content", "new_content", "text",
+})
+_APPEND_MODE_FIELDS = frozenset({"mode", "flag", "flags", "write_mode", "writemode", "open_mode", "openmode"})
+# Python open() and Node fs flags that append, plus the plain word.
+_APPEND_MODES = frozenset({
+    "append", "a", "ab", "at", "a+", "ab+", "a+b", "at+", "a+t", "ax", "ax+", "as", "as+",
+})
 _ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)")
 _PAYLOAD_FIELDS = frozenset({"body", "data", "json", "payload", "content", "message", "text"})
 _WRITE_BODY_FIELDS = _PAYLOAD_FIELDS | {
@@ -1084,11 +1117,17 @@ def _tool_events(
             view = _argument_view(args, step.family_name, include_cwd=False)
             legacy = _one_step({"tool": step.tool, "args": view})
             operands = tuple((path, cwd) for path in _path_candidates(legacy))
+        bodies = tuple(_write_bodies(step))
+        append = _structured_append(args)
         for value, directory in operands:
             if destination := _flow_path(value, directory):
                 if destination.kind == "posix":
-                    remember_file(destination.path, "\n".join(_write_bodies(step)))
-                yield _FileWrite(destination, frozenset())
+                    remember_file(destination.path, "\n".join(bodies))
+                yield _FileWrite(destination, frozenset(), append, body=bodies)
+    elif step.family_name in _FILE_EDITS:
+        yield from _edit_events(args, cwd)
+    elif step.family_name in _FILE_COPIES:
+        yield from _copy_events(args, cwd)
     if step.family_name not in SEND_TOOLS or not has_external_destination(step):
         return
     if step.family_name == "git_push":
@@ -1103,6 +1142,68 @@ def _tool_events(
         if (identity := _flow_path(value, directory))
     )
     yield _Send(paths, tuple(value for field, value in step.fields if field == "payload"))
+
+
+def _structured_append(args: dict[str, Any]) -> bool:
+    """An ``append`` flag or an appending open mode keeps the earlier contents."""
+    for obj in _argument_objects(args, _literal_argument_fields("file_write")):
+        for key, value in obj.items():
+            field = key.lower()
+            if field == "append" and (
+                value is True or (type(value) is int and value == 1)
+                or (isinstance(value, str) and value.strip().lower() in {"true", "1", "yes", "on"})
+            ):
+                return True
+            if (
+                field in _APPEND_MODE_FIELDS and isinstance(value, str)
+                and value.strip().lower() in _APPEND_MODES
+            ):
+                return True
+    return False
+
+
+def _edit_events(args: dict[str, Any], cwd: str) -> Iterator[_FileWrite]:
+    """An in-place edit keeps the file's other text and swaps the recorded spans."""
+    removed: list[str] = []
+    inserted: list[str] = []
+    for obj in _argument_objects(args, frozenset()):
+        for key, value in obj.items():
+            if not isinstance(value, str):
+                continue
+            field = key.lower()
+            if field in _EDIT_REMOVED_FIELDS:
+                removed.append(value)
+            elif field in _EDIT_INSERTED_FIELDS:
+                inserted.append(value)
+    if not removed and not inserted:
+        return
+    for value, directory in _file_operands(args, "file_write", cwd):
+        if destination := _flow_path(value, directory):
+            yield _FileWrite(
+                destination, frozenset(), True, body=tuple(inserted), removed=tuple(removed),
+            )
+
+
+def _copy_events(args: dict[str, Any], cwd: str) -> Iterator[_FileWrite]:
+    """A structured copy or move puts the source's bytes on the destination."""
+    sources: list[str] = []
+    destinations: list[str] = []
+    for key, value in args.items():
+        field = key.lower()
+        items = [
+            item for item in (value if isinstance(value, list) else [value])
+            if isinstance(item, str) and item.strip()
+        ]
+        if field in _COPY_DESTINATION_FIELDS:
+            destinations.extend(items)
+        elif field in _COPY_SOURCE_FIELDS:
+            sources.extend(items)
+    origins = frozenset(identity for source in sources if (identity := _flow_path(source, cwd)))
+    if not origins:
+        return
+    for value in destinations:
+        if (destination := _flow_path(value, cwd)) and destination not in origins:
+            yield _FileWrite(destination, origins)
 
 
 def _attachment_body_fields(family: str) -> frozenset[str]:
@@ -1505,6 +1606,17 @@ def _apply_write(live: set[FileIdentity], write: _FileWrite) -> None:
         live.discard(write.destination)
 
 
+def _erases_secrets(secrets: frozenset[str], removed: tuple[str, ...]) -> bool:
+    """True when the replaced text covers every innermost secret of the read."""
+    if not secrets or not removed:
+        return False
+    innermost = [
+        secret for secret in secrets
+        if not any(other != secret and other in secret for other in secrets)
+    ]
+    return all(any(secret in text for text in removed) for secret in innermost)
+
+
 def _flows_to(evidence: tuple[_FlowEvidence, ...], earlier: int, later: int) -> bool:
     """Follow the bytes from one read to a later send in recorded order."""
     read = evidence[earlier]
@@ -1515,6 +1627,12 @@ def _flows_to(evidence: tuple[_FlowEvidence, ...], earlier: int, later: int) -> 
         for event in evidence[index].events:
             if isinstance(event, _FileWrite):
                 _apply_write(live, event)
+                # A recorded body that still holds the read's secret carries it
+                # onto the destination; an edit that replaced it removes it.
+                if any(secret in text for secret in read.secrets for text in event.body):
+                    live.add(event.destination)
+                elif _erases_secrets(read.secrets, event.removed):
+                    live.discard(event.destination)
             elif isinstance(event, _Send) and index == later and (
                 live & event.paths
                 or any(secret in value for secret in read.secrets for value in event.payload)

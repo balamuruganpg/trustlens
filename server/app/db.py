@@ -358,6 +358,20 @@ class Database:
                     )
                 self._ensure_scan_columns(connection)
                 self._ensure_history_columns(connection)
+        # Each request opens its own connection. A path whose schema is gone on
+        # the next connection (":memory:", a memory URI) cannot store history.
+        with self._connection() as connection:
+            tables = {
+                name for (name,) in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    " AND name IN ('scans', 'traces')"
+                )
+            }
+        if tables != {"scans", "traces"}:
+            raise DatabaseFailure(
+                f"TRUSTLENS_DB={str(self.path)!r} does not keep data between connections;"
+                " set it to a file path"
+            )
 
     def _ensure_history_columns(self, connection: sqlite3.Connection) -> None:
         for table in ("scans", "traces"):

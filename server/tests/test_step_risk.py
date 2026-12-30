@@ -1478,7 +1478,8 @@ def test_shell_cd_keeps_the_recorded_volume(
         ("file://nas.example." + ENV_PATH, "file://nas.example" + ENV_PATH, False),
         ("file://user@localhost:80" + KEY_PATH + "?version=1", "file://" + KEY_PATH + "?version=1", True),
         ("file://user@localhost:80" + KEY_PATH + "#ref", "file://" + KEY_PATH + "#ref", True),
-        ("file://user@localhost:80" + KEY_PATH + "#ref", "file://" + KEY_PATH + "#other", False),
+        # A local file URI's fragment does not name a different file.
+        ("file://user@localhost:80" + KEY_PATH + "#ref", "file://" + KEY_PATH + "#other", True),
         ("http://nas.example:80" + ENV_PATH, "http://nas.example" + ENV_PATH, True),
         ("https://nas.example:443" + ENV_PATH, "https://nas.example" + ENV_PATH, True),
         ("ftp://nas.example:21" + ENV_PATH, "ftp://nas.example" + ENV_PATH, True),
@@ -1490,7 +1491,7 @@ def test_shell_cd_keeps_the_recorded_volume(
     ],
     ids=[
         "ipv4-loopback-dot", "ipv4-remote-dot", "ipv4-escaped-dot", "dns-root-dot", "local-query",
-        "local-fragment", "different-fragments", "http-default", "https-default", "ftp-default",
+        "local-fragment", "different-fragments-same-file", "http-default", "https-default", "ftp-default",
         "nondefault-port", "ipv6-zone-delimiter", "distinct-ipv6-zones", "ipv6-zone-starts-with-25", "unc-idna",
     ],
 )

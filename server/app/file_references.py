@@ -266,6 +266,8 @@ def _file_identity(uri: re.Match[str], authority: _Authority) -> FileIdentity:
         server, share_path = embedded
         return _file_share_identity(_unc_host(server), share_path, suffix)
     if _is_local_host(authority.host):
+        # A local file URI's query or fragment does not name a different file.
+        suffix = None
         drive = _file_uri_drive(path)
         # Resolve URI dot segments within the drive before checking whether
         # the remaining path can be represented as a native file identity.

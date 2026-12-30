@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Replay follows a secret through structured file tools. A `file_write` whose recorded body still holds the read's secret carries it to the written path, a new path included. An `append` flag or an appending `mode`/`flags` (`a`, `a+`, `append`, …) keeps the earlier contents, as shell `>>` does. `file_copy`, `copy`, `cp`, `file_move`, `mv`, `file_rename` and their `*_file` forms carry the source to the destination, as shell `cp`/`mv` do. A `file_edit` keeps the file live unless its replaced text covers every recorded secret of the read and its new text adds none back. Rule arguments and signals are unchanged; only which earlier read Replay credits moves.
+- A local `file:` URI's query or fragment no longer names a different file: `file:///opt/orbit/.env?x=1` and `#frag` are the same file as `/opt/orbit/.env`. Share-host file URIs keep their suffix.
+- The server refuses to start when `TRUSTLENS_DB` does not keep data between connections (`:memory:`, `file::memory:?cache=shared`), instead of reporting healthy and answering every history request with `500`.
 - Replay credits earlier sensitive reads when a send uses their recorded payload or file contents. Shell pipelines carry file copies forward, truncating writes replace the old contents, and each send checks the file state at that point in the command. Fixed options, destination metadata, and unrelated reads stay out of the attribution.
 - An explicit read path takes precedence over conflicting directory and filename hints, including a relative basename resolved against the working directory. Path matching keeps `${NAME}_suffix` distinct from `$NAME_suffix`.
 - Malformed file URI authorities, including nonnumeric ports and ports outside `0`–`65535`, and non-finite numbers in trace arguments return JSON `422` errors before persistence. Strict integer parent IDs that are absent from scan history return `404`, including those outside SQLite's integer range.
