@@ -112,6 +112,12 @@ const STORED_TIMESTAMP = new RegExp(
   String.raw`((?:${WHITESPACE}*${NATIVE_ZONE_NAME})+(?:${ZONE_LABEL})?)?)?)?$`,
   'su',
 )
+// `datetime.fromisoformat` accepts an empty fraction right before `Z` or a whole
+// numeric offset (`00:15:00.Z`, `00:15:00,+05:30`), so the server orders those rows.
+// The separator is one non-digit character, and an end-of-day `24` clock stays unparsed.
+const EMPTY_CLOCK_FRACTION = new RegExp(
+  String.raw`^((?:${DAY})\D(?!24)${CLOCK})[.,](?=(?:[Zz]|[+-]${CLOCK})$)`, 'u',
+)
 const ZONELESS_TIMESTAMP = new RegExp(String.raw`^(${CALENDAR_DAY})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$`)
 const SUB_MILLISECOND_DIGITS = new RegExp(String.raw`(?<=(?:^|[Tt/.]|${WHITESPACE})\d{1,2}:\d{2}:\d{2}\.\d{3})\d+`, 'u')
 const DATE_LIMIT_MILLISECONDS = 8_640_000_000_000_000
@@ -586,7 +592,7 @@ function parseBoundaryTimestamp(date: string): number {
 }
 
 export function parseStoredTimestamp(iso: string): [milliseconds: number, remainder: string] | null {
-  const timestamp = normalizeTimestamp(iso.replace(EDGE_WHITESPACE, ''))
+  const timestamp = normalizeTimestamp(iso.replace(EDGE_WHITESPACE, '').replace(EMPTY_CLOCK_FRACTION, '$1'))
   if (!timestamp) return null
   const [normalized, offsetSeconds, signedOffsetFraction] = timestamp
   let remainder = ''

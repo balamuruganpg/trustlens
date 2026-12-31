@@ -82,6 +82,37 @@ app.add_middleware(
 )
 
 
+class _ApiHeadAsGet:
+    """Answer HEAD on an `/api` path exactly like GET, minus the body.
+
+    FastAPI's GET routes do not accept HEAD, so the `/api/{path}` catch-all
+    used to win and every documented GET route answered HEAD with 404. The
+    status and headers (including `content-length`) are GET's; unknown
+    `/api` paths still get GET's JSON 404.
+    """
+
+    def __init__(self, application: Any) -> None:
+        self.app = application
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if scope["type"] != "http" or scope["method"] != "HEAD" or not (
+            path == "/api" or path.startswith("/api/")
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_without_body(message: Any) -> None:
+            if message["type"] == "http.response.body":
+                message = {**message, "body": b""}
+            await send(message)
+
+        await self.app({**scope, "method": "GET"}, receive, send_without_body)
+
+
+app.add_middleware(_ApiHeadAsGet)
+
+
 class PromptRequest(BaseModel):
     text: str
     # Set only when this string is one clause of an existing case scan.
@@ -449,8 +480,9 @@ if _FRONTEND_DIST.is_dir():
 
     @app.exception_handler(404)
     def spa_fallback(request: Request, exc: HTTPException) -> Response:
-        # Unknown /api paths keep the JSON 404; any other unmatched GET is a
-        # client-side route and gets the app shell.
-        if request.url.path.startswith("/api"):
+        # Unknown /api paths keep the JSON 404; any other unmatched GET (or
+        # HEAD) is a client-side route and gets the app shell. Other methods
+        # on an unmatched path stay a JSON 404.
+        if request.url.path.startswith("/api") or request.method not in ("GET", "HEAD"):
             return JSONResponse(status_code=404, content={"detail": "Not Found"})
         return FileResponse(_FRONTEND_DIST / "index.html")

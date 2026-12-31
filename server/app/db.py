@@ -35,6 +35,14 @@ _TIMESTAMP_WHITESPACE = r"[\s\ufeff]"
 _TIMESTAMP_EDGE_WHITESPACE = re.compile(rf"^{_TIMESTAMP_WHITESPACE}+|{_TIMESTAMP_WHITESPACE}+$")
 _OFFSET_SUFFIX = re.compile(rf"{_TIMESTAMP_WHITESPACE}*({_WHOLE_NUMERIC_OFFSET})(?:[.,](\d+))?")
 _UTC_SUFFIX = re.compile(rf"{_TIMESTAMP_WHITESPACE}*[Zz]")
+_ISO_CLOCK_ZONE_WORD = re.compile(
+    rf"(\d{{4}}-\d{{2}}-\d{{2}}[Tt]{_CLOCK}(?:[.,]\d+)?){_TIMESTAMP_WHITESPACE}*([A-Za-z]{{2,3}})"
+)
+_ISO_CLOCK_ZONE_WORD_OFFSETS = {
+    "gmt": "Z", "utc": "Z", "ut": "Z",
+    "edt": "-04:00", "est": "-05:00", "cdt": "-05:00", "cst": "-06:00",
+    "mdt": "-06:00", "mst": "-07:00", "pdt": "-07:00", "pst": "-08:00",
+}
 _ZONED_SLASH_CLOCK_PREFIX = re.compile(
     r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
     rf"(?:{_TIMESTAMP_WHITESPACE}*[/Tt]{_TIMESTAMP_WHITESPACE}*|{_TIMESTAMP_WHITESPACE}+)"
@@ -174,7 +182,15 @@ def _normalize_history_timestamp(value: str) -> tuple[datetime, int, str] | None
     uncommented = strip_edge_comments(text)
     if uncommented != text and (normalized := _normalize_iso_timestamp(uncommented)) is not None:
         return normalized
-    return parse_legacy_timestamp(_TIMESTAMP_EDGE_WHITESPACE.sub("", uncommented))
+    if (normalized := parse_legacy_timestamp(_TIMESTAMP_EDGE_WHITESPACE.sub("", uncommented))) is not None:
+        return normalized
+    # Case Files reads an ISO `T` clock followed by one bare zone word
+    # (`2026-11-28T22:00:00 PST`) as that clock at the word's offset.
+    if zoned := _ISO_CLOCK_ZONE_WORD.fullmatch(text):
+        offset = _ISO_CLOCK_ZONE_WORD_OFFSETS.get(zoned[2].lower())
+        if offset is not None:
+            return _normalize_iso_timestamp(zoned[1] + offset)
+    return None
 
 
 def _normalize_iso_timestamp(value: str) -> tuple[datetime, int, str] | None:

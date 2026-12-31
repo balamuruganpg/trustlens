@@ -12,7 +12,7 @@ import {
   VerdictBadge,
 } from '../components/ui'
 import { useCaseRoute } from '../lib/caseRoute'
-import { clauseUnderline, scoredClauseCount, splitClauses, type ClauseSlice } from '../lib/clauses'
+import { clauseUnderline, hasScanContent, scoredClauseCount, splitClauses, type ClauseSlice } from '../lib/clauses'
 import { formatScore, formatWhen, parseRouteId, previewText } from '../lib/format'
 import { caseStory, explainSignal } from '../lib/stories'
 import { useAsync } from '../lib/useAsync'
@@ -140,7 +140,7 @@ function Dissection({ route }: { route: ReturnType<typeof useCaseRoute> }) {
     try {
       const scan = await load()
       if (request.current !== ticket) return
-      const prompt = text ?? (scan.text.trim() ? scan.text : null)
+      const prompt = text ?? (hasScanContent(scan.text) ? scan.text : null)
       if (text === null) setDraft(prompt ?? '')
       scoreClauses(scan, prompt, ticket)
       if (text !== null) {
@@ -171,7 +171,7 @@ function Dissection({ route }: { route: ReturnType<typeof useCaseRoute> }) {
   function onScan() {
     if (busy.current) return
     const prompt = draft
-    if (!prompt.trim()) {
+    if (!hasScanContent(prompt)) {
       setView({ status: 'error', title: 'Nothing to scan', message: 'Enter a prompt to scan.', field: true })
       return
     }
@@ -263,7 +263,7 @@ function Dissection({ route }: { route: ReturnType<typeof useCaseRoute> }) {
           />
           <div className="mt-3 flex items-center justify-between gap-3">
             <p className="text-xs text-muted">Ctrl+Enter dissects.</p>
-            <Button type="submit" disabled={draft.trim() === '' || view.status === 'loading'}>
+            <Button type="submit" disabled={!hasScanContent(draft) || view.status === 'loading'}>
               Dissect
             </Button>
           </div>

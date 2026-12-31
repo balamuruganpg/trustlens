@@ -730,7 +730,7 @@ def test_demo_prompts_returns_list(base_url: str) -> None:
     # SPEC-AMBIGUOUS: "missing files → empty lists" is read as a bare JSON
     # array, not an object wrapper. SPEC-AMBIGUOUS: the JSONL fields are
     # named text, label, and category, but label's type is not given.
-    # text and category are strings, matching scan text and category elsewhere.
+    # text is a string, matching scan text elsewhere.
     response = api(base_url, "GET", "/api/demo/prompts")
     body = require_json(response, 200, "GET /api/demo/prompts")
     assert isinstance(body, list), "demo prompts must be a JSON list"

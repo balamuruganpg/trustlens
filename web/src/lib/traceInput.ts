@@ -100,8 +100,8 @@ export function parseTraceJson(raw: string): TraceParse {
     if ('risk' in step && !('args' in step)) {
       return { ok: false, error: `${label} is a stored analysis. Paste the trace input with tool, args, and result.` }
     }
-    if (typeof step.tool !== 'string' || !step.tool.trim()) {
-      return { ok: false, error: `${label} needs a tool name.` }
+    if (typeof step.tool !== 'string') {
+      return { ok: false, error: `${label} needs a tool string.` }
     }
     if (!isRecord(step.args)) return { ok: false, error: `${label} needs an args object.` }
     if (typeof step.result !== 'string') return { ok: false, error: `${label} needs a result string.` }

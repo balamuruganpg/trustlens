@@ -17,7 +17,7 @@ TrustLens is a small web product in front of three trust checks Krish already us
 
 ## How a request moves
 
-The browser talks only to the Vite dev server. Vite proxies `/api` to `http://localhost:8000`. The FastAPI process owns scoring, storage, and the demo files. PromptWarden and AgentSentinel are imported libraries. The paired comparison does not call out to the PromptRegress package; the spec puts that math in the server, stdlib only, using PromptRegress's method.
+In development the browser talks only to the Vite dev server, and Vite proxies `/api` to `http://localhost:8000`. In the production / Docker build there is no Vite: when `web/dist` exists, the FastAPI process serves both `/api` and the built Inspection Theater on port 8000. The FastAPI process owns scoring, storage, and the demo files. PromptWarden and AgentSentinel are imported libraries. The paired comparison does not call out to the PromptRegress package; the spec puts that math in the server, stdlib only, using PromptRegress's method.
 
 ```mermaid
 flowchart TB

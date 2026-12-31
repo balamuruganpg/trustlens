@@ -146,7 +146,7 @@ Default origin is `http://localhost:8000`. Override it when the API is elsewhere
 TRUSTLENS_BASE_URL=http://127.0.0.1:8000 python -m pytest contract-tests -q
 ```
 
-What you should see when the API is up: **33 passed**. Skips mean the probe could not open a connection. A skip is not a green contract. The skip text names the origin and the socket error. Details, the case list, and the `# SPEC-AMBIGUOUS:` notes are in `contract-tests/README.md`.
+What you should see when the API is up: **38 passed**. Skips mean the probe could not open a connection. A skip is not a green contract. The skip text names the origin and the socket error. Details, the case list, and the `# SPEC-AMBIGUOUS:` notes are in `contract-tests/README.md`.
 
 The suite **inserts** scans and traces into `TRUSTLENS_DB`. There is no delete API. Use a database you can throw away, or accept the extra rows. Screenshot capture in `docs/screenshot-plan.md` is cleaner before this step.
 
