@@ -295,6 +295,11 @@ async def invalid_file_reference(_: Request, error: InvalidFileReference) -> JSO
     return JSONResponse(status_code=422, content={"detail": str(error)})
 
 
+@app.exception_handler(engines.TraceTooDeep)
+async def trace_too_deep(_: Request, error: engines.TraceTooDeep) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": str(error)})
+
+
 def _database_error(status: int, detail: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"detail": detail})
 

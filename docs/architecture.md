@@ -123,7 +123,7 @@ All bodies are JSON. Prefix `/api`.
 | `POST /api/scan` | 200 scan: `id`, `text`, `score` in 0..1, `flagged`, `categories`, `signals`, `created_at`, `kind` (`case` or `clause`), `parent_id` | 422 for blank `text`, a non-integer, non-null `parent_id`, or a clause parent. Any absent integer parent returns 404 |
 | `GET /api/scans?limit=50` | `{"items": [scan, ...]}` newest first | — |
 | `GET /api/scans/{id}` | One scan | 404 |
-| `POST /api/traces` | 200 trace, including annotated `steps` | JSON 422 for an invalid trace shape, a malformed file URI authority in a structured path argument (including a nonnumeric or out-of-range port), or a non-finite number anywhere in step arguments. Validation runs before persistence. |
+| `POST /api/traces` | 200 trace, including annotated `steps` | JSON 422 for an invalid trace shape, a malformed file URI authority in a structured path argument (including a nonnumeric or out-of-range port), a non-finite number anywhere in step arguments, or step arguments nested too deeply to scan. Validation runs before persistence. |
 | `GET /api/traces?limit=50` | Same list pattern as scans, items are traces | — |
 | `GET /api/traces/{id}` | One trace | 404 |
 | `POST /api/compare` | 200 with `n`, means, `mean_diff`, `ci_low`, `ci_high`, `mcnemar_p`, `gate` of `PASS` or `FAIL` | 422 on mismatched lengths, length under 2, or a non-finite value |

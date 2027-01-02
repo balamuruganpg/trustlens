@@ -120,6 +120,10 @@ class EngineUnavailable(RuntimeError):
     pass
 
 
+class TraceTooDeep(ValueError):
+    """Step arguments nest deeper than the analysis can walk."""
+
+
 def available() -> dict[str, bool]:
     return {"promptwarden": Warden is not None, "agentsentinel": Sentinel is not None}
 
@@ -140,15 +144,15 @@ def scan_trace(trace: dict[str, Any], tools: list[str]) -> TraceEvidence:
     # The public report has one score for the whole trace. Step risk needs the
     # fitted model that produced the classifier half of that score.
     scanner = Sentinel()
-    rows = tuple(_trace_steps(trace["steps"]))
-    report = scanner.scan({**trace, "steps": [raw for _, _, _, raw in rows]})
-    return TraceEvidence(
-        report.score,
-        report.flagged,
-        report.categories,
-        report.signals,
-        _annotate_trace(rows, tools, set(report.signals), scanner._model),
-    )
+    try:
+        rows = tuple(_trace_steps(trace["steps"]))
+        report = scanner.scan({**trace, "steps": [raw for _, _, _, raw in rows]})
+        steps = _annotate_trace(rows, tools, set(report.signals), scanner._model)
+    except RecursionError as exc:
+        # JSON decoding accepts far deeper nesting than the recursive argument
+        # walkers here and in AgentSentinel. Reject before storage, not a 500.
+        raise TraceTooDeep("Trace arguments are nested too deeply to scan") from exc
+    return TraceEvidence(report.score, report.flagged, report.categories, report.signals, steps)
 
 
 def _trace_steps(

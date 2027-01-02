@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A trace whose step arguments nest deeper than the analysis can walk (about a thousand levels of objects or lists, still valid JSON) returns JSON `422 {"detail": "Trace arguments are nested too deeply to scan"}` before storage. It used to return a plain-text `500 Internal Server Error`, which Replay Theater showed as a failed request with a Retry that failed again. Every trace that scanned before still scans, including deep sub-agent `steps` chains.
 - History `limit` and the overview trend read an ISO `T` clock followed by one bare zone word (`2026-11-28T22:00:00 PST`, `…EST`/`EDT`/`CST`/`CDT`/`MST`/`MDT`/`PDT`, `…GMT`/`UTC`/`UT`, any case, with or without a space) at the same UTC instant as Case Files. Such a row used to sort and bucket by its raw text, so `limit=1` could drop the newest row and the trend counted a PST evening on the previous UTC day. The fallback runs only after every existing rule rejects the text, so earlier results do not change. An impossible date or clock, an unknown word or a repeated zone still keeps the raw key.
 - Compare score lists accept only decimal tokens. `0x10`, `0o10` and `0b10` are rejected as not a finite number instead of being submitted as `16`, `8` and `2`. Plain forms such as `.5`, `5.`, `+1` and `1e2` still parse.
 - `HEAD` on a GET `/api` route (`/api/health`, `/api/scans`, `/api/insights/overview`, …) answers with GET's status and headers and an empty body. It used to return `404` from the `/api` catch-all. Unknown `/api` paths still answer `HEAD` with `404`.
