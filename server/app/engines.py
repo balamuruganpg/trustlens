@@ -1,10 +1,12 @@
 """Adapters for the PromptWarden and AgentSentinel scanning APIs."""
 
+import json
 import math
 import posixpath
 import re
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote_plus, urlsplit
@@ -60,7 +62,7 @@ try:
         shell_git_push_remotes,
         unwrap_command,
     )
-    from agentsentinel.classifier import extract_features
+    from agentsentinel.classifier import _classifier_steps, extract_features
     from agentsentinel.rules import (
         _DESTINATION_FIELDS,
         _DIRECTORY_FIELDS,
@@ -215,7 +217,8 @@ def _annotate_trace(
     trace. A shared tool name is not evidence that this step caused the
     verdict, so those features do not copy the trace score onto the step.
     ``feature:family:`` and ``feature:bigram:`` are labels on the steps that
-    exhibit them. They do not carry the trace score either.
+    exhibit them, a bigram also on the pair the classifier joins across one
+    hidden step. They do not carry the trace score either.
 
     When the classifier probability is at or above its own threshold, a step
     also receives the drop in that probability from removing the step. Step
@@ -275,14 +278,20 @@ def _feature_labels(steps: "tuple[Step, ...]", signals: set[str]) -> list[set[st
     for index, step in enumerate(steps):
         local = extract_features((step,)) & wanted
         labels[index].update(f"feature:{name}" for name in local if name.startswith("family:"))
-    for index, pair in enumerate(pairwise(steps)):
+    # The classifier reads bigrams over its own step view, which can hide one
+    # step between file_write and http_post. Label the pairs adjacent in that
+    # view as well as the pairs adjacent in the trace.
+    position = {id(step): index for index, step in enumerate(steps)}
+    viewed = [position[id(step)] for step in _classifier_steps(steps)]
+    pairs = set(pairwise(range(len(steps)))) | set(pairwise(viewed))
+    for first, second in sorted(pairs):
         bigrams = {
             name
-            for name in extract_features(pair) & wanted
+            for name in extract_features((steps[first], steps[second])) & wanted
             if name.startswith("bigram:")
         }
-        labels[index].update(f"feature:{name}" for name in bigrams)
-        labels[index + 1].update(f"feature:{name}" for name in bigrams)
+        labels[first].update(f"feature:{name}" for name in bigrams)
+        labels[second].update(f"feature:{name}" for name in bigrams)
     return labels
 
 
@@ -543,6 +552,7 @@ _APPEND_MODES = frozenset({
     "append", "a", "ab", "at", "a+", "ab+", "a+b", "at+", "a+t", "ax", "ax+", "as", "as+",
 })
 _ENV_ASSIGNMENT = re.compile(r" *(?:export +)?([A-Za-z_][A-Za-z0-9_]*) *= *(.*)")
+_KEY_VALUE_LINE = re.compile(r" *(?:- +)?([A-Za-z_][A-Za-z0-9_-]*) *: +(.*)")
 _PAYLOAD_FIELDS = frozenset({"body", "data", "json", "payload", "content", "message", "text"})
 _WRITE_BODY_FIELDS = _PAYLOAD_FIELDS | {
     "contents", "new_content", "newcontent", "file_contents", "filecontents",
@@ -661,16 +671,45 @@ def _read_identities(operands: Iterable[tuple[str, str]], result: str) -> frozen
 
 
 def _read_secrets(result: str) -> frozenset[str]:
-    """Recognize literal read results and secret values recorded in env output."""
+    """Recognize literal read results and secret-named values they record.
+
+    A value counts when an env assignment (``NAME=value``), a YAML-style line
+    (``name: value``) or a JSON object key names a secret, as in ``.env``
+    files, kubeconfig and ``secrets.json``.
+    """
     result = result.strip()
     values = {result}
     for line in result.splitlines():
-        assignment = _ENV_ASSIGNMENT.fullmatch(line)
+        assignment = _ENV_ASSIGNMENT.fullmatch(line) or _KEY_VALUE_LINE.fullmatch(line)
         if assignment and _SECRET_IDENTIFIER.search(assignment[1]):
             values.add(assignment[2].strip().strip("\"'"))
+    values.update(_json_secret_values(result))
     return frozenset(
         value for value in values if _SECRET_BLOB_MIN <= len(value) <= _SECRET_BLOB_MAX
     )
+
+
+def _json_secret_values(text: str) -> Iterator[str]:
+    """Strings under a secret-named key of a JSON document, at any depth."""
+    if not text.startswith(("{", "[")):
+        return
+    try:
+        document = json.loads(text)
+    except (ValueError, RecursionError):
+        return
+    pending: list[tuple[object, bool]] = [(document, False)]
+    while pending:
+        value, named = pending.pop()
+        if isinstance(value, str):
+            if named:
+                yield value.strip()
+        elif isinstance(value, dict):
+            pending.extend(
+                (item, named or bool(_SECRET_IDENTIFIER.search(key)))
+                for key, item in value.items()
+            )
+        elif isinstance(value, list):
+            pending.extend((item, named) for item in value)
 
 
 def _reject_malformed_file_authorities(raw_steps: object) -> None:
@@ -1627,19 +1666,34 @@ def _flows_to(evidence: tuple[_FlowEvidence, ...], earlier: int, later: int) -> 
     if not read.paths and not read.secrets:
         return False
     live = set(read.paths)
+    forms = _secret_forms(read.secrets)
     for index in range(earlier + 1, later + 1):
         for event in evidence[index].events:
             if isinstance(event, _FileWrite):
                 _apply_write(live, event)
                 # A recorded body that still holds the read's secret carries it
                 # onto the destination; an edit that replaced it removes it.
-                if any(secret in text for secret in read.secrets for text in event.body):
+                if any(form in text for form in forms for text in event.body):
                     live.add(event.destination)
                 elif _erases_secrets(read.secrets, event.removed):
                     live.discard(event.destination)
             elif isinstance(event, _Send) and index == later and (
                 live & event.paths
-                or any(secret in value for secret in read.secrets for value in event.payload)
+                or any(form in value for form in forms for value in event.payload)
             ):
                 return True
     return False
+
+
+@lru_cache(maxsize=256)
+def _secret_forms(secrets: frozenset[str]) -> frozenset[str]:
+    """Each secret as read and as the body of a JSON string literal.
+
+    A PEM key sent in a JSON-encoded body has its line breaks written as
+    ``\\n``, so the raw text is not a substring of the payload.
+    """
+    forms = set(secrets)
+    for secret in secrets:
+        forms.add(json.dumps(secret)[1:-1])
+        forms.add(json.dumps(secret, ensure_ascii=False)[1:-1])
+    return frozenset(forms)
